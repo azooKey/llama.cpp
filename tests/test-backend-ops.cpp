@@ -2832,6 +2832,39 @@ struct test_sum : public test_case {
     }
 };
 
+struct test_hc4 : public test_case {
+    const ggml_op op;
+    const int64_t tokens;
+
+    test_hc4(ggml_op op, int64_t tokens) : op(op), tokens(tokens) {}
+
+    std::string vars() override {
+        return VARS_TO_STR1(tokens);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t width = 256;
+        if (op == GGML_OP_SWIGLU_PACKED) {
+            return ggml_swiglu_packed(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * width, tokens));
+        }
+
+        auto * streams = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, 4, tokens);
+        if (op == GGML_OP_HC4_ROUTER) {
+            auto * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4 * width, 8);
+            auto * bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 8);
+            return ggml_hc4_router(ctx, streams, weight, bias, 1e-6f);
+        }
+
+        auto * logits = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8, tokens);
+        if (op == GGML_OP_HC4_MIX) {
+            return ggml_hc4_mix(ctx, streams, logits);
+        }
+
+        auto * delta = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, tokens);
+        return ggml_hc4_update(ctx, streams, logits, delta);
+    }
+};
+
 // GGML_OP_SUM_ROWS
 struct test_sum_rows : public test_case {
     const ggml_type type;
@@ -4283,6 +4316,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_sum());
     test_cases.emplace_back(new test_sum_rows());
+    for (int64_t tokens : {1, 8, 64}) {
+        for (ggml_op op : {GGML_OP_HC4_ROUTER, GGML_OP_HC4_MIX, GGML_OP_HC4_UPDATE, GGML_OP_SWIGLU_PACKED}) {
+            test_cases.emplace_back(new test_hc4(op, tokens));
+        }
+    }
     test_cases.emplace_back(new test_mean());
     test_cases.emplace_back(new test_upscale());
     test_cases.emplace_back(new test_upscale(GGML_TYPE_F32, { 512, 512, 3, 1 }, 2, true));
@@ -4295,6 +4333,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_arange());
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_leaky_relu());
+
+    for (int64_t tokens : {1, 8, 64}) {
+        test_cases.emplace_back(new test_flash_attn_ext(32, 2, 4, 256, tokens));
+    }
 
     for (int hs : { 64, 80, 128, 256, }) {
         for (bool mask : { true, false } ) {

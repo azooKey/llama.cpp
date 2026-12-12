@@ -1712,6 +1712,72 @@ class LlamaModel(Model):
                 raise ValueError(f"Unprocessed experts: {experts}")
 
 
+@Model.register("ZenzHCForCausalLM")
+class ZenzHC4Model(LlamaModel):
+    model_arch = gguf.MODEL_ARCH.ZENZ_HC4
+
+    def set_gguf_parameters(self):
+        if self.hparams.get("num_streams") != 4:
+            raise ValueError("Zenz HC requires four residual streams")
+        # Earlier HC checkpoints used the fixed training epsilon without serializing it.
+        self.hparams.setdefault("rms_norm_eps", 1e-6)
+        super().set_gguf_parameters()
+
+    def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
+        if new_name.endswith((".hc_attn_router.weight", ".hc_ffn_router.weight")):
+            return gguf.GGMLQuantizationType.F32
+        return super().tensor_force_quant(name, new_name, bid, n_dims)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if not name.startswith("model."):
+            name = "model." + name
+        if name.startswith("model.engram."):
+            return [(f"blk.1.engram_{name.rsplit('.', 1)[1]}.weight", data_torch)]
+        if name.endswith(".mlp.router.weight"):
+            return [(f"blk.{bid}.ffn_gate_inp.weight", data_torch)]
+        if ".mlp.experts." in name:
+            if self._experts is None:
+                self._experts = [{} for _ in range(self.block_count)]
+            assert bid is not None
+            tensors = self._experts[bid]
+            tensors[name] = data_torch
+            count = self.hparams["num_local_experts"]
+            if len(tensors) < 3 * count:
+                return []
+            packed = {
+                matrix: torch.stack([
+                    tensors.pop(f"model.layers.{bid}.mlp.experts.{i}.{matrix}_proj.weight")
+                    for i in range(count)
+                ])
+                for matrix in ("gate", "up", "down")
+            }
+            output = [(f"blk.{bid}.ffn_{matrix}_exps.weight", value) for matrix, value in packed.items()]
+            output.append((f"blk.{bid}.ffn_gate_up_exps.weight", torch.cat((packed["gate"], packed["up"]), dim=1)))
+            return output
+        output = list(super().modify_tensors(data_torch, name, bid))
+        if self.hparams.get("engram_scales_by_order") and name.endswith(
+                ("mlp.gate_proj.weight", "mlp.up_proj.weight")):
+            if not hasattr(self, "_dense_ffn"):
+                self._dense_ffn = {}
+            group = self._dense_ffn.setdefault(bid, {})
+            group[name.split(".")[-2]] = output[0][1]
+            if len(group) == 2:
+                output.append((f"blk.{bid}.ffn_gate_up.weight", torch.cat([group["gate_proj"], group["up_proj"]])))
+                del self._dense_ffn[bid]
+        if self.hparams.get("engram_scales_by_order") and name.endswith(
+                ("self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight")):
+            if not hasattr(self, "_qkv"):
+                self._qkv = {}
+            projected = self._qkv.setdefault(bid, {})
+            projected[name.split(".")[-2]] = output[0][1]
+            if len(projected) == 3:
+                output.append((f"blk.{bid}.attn_qkv.weight", torch.cat([
+                    projected[key] for key in ("q_proj", "k_proj", "v_proj")
+                ])))
+                del self._qkv[bid]
+        return output
+
+
 @Model.register("DeciLMForCausalLM")
 class DeciModel(Model):
     model_arch = gguf.MODEL_ARCH.DECI

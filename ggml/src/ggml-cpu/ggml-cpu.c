@@ -38,11 +38,14 @@
 #include <omp.h>
 #endif
 
+#if defined(GGML_USE_LLAMAFILE) && defined(__ARM_FEATURE_MATMUL_INT8)
+#define ZENZ_CPU_LLAMAFILE_I8MM
+#endif
 #if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
 #undef GGML_USE_LLAMAFILE
 #endif
 
-#ifdef GGML_USE_LLAMAFILE
+#if defined(GGML_USE_LLAMAFILE) || defined(ZENZ_CPU_LLAMAFILE_I8MM)
 #include "llamafile/sgemm.h"
 #endif
 
@@ -6212,6 +6215,66 @@ static void ggml_compute_forward_sum(
     }
 }
 
+static void ggml_compute_forward_hc4_router(
+        const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    const struct ggml_tensor * streams = dst->src[0];
+    const int width = 4 * streams->ne[0];
+    const float * weight = (const float *) dst->src[1]->data;
+    const float * bias = (const float *) dst->src[2]->data;
+    const float eps = ggml_get_op_params_f32(dst, 0);
+    for (int64_t token = params->ith; token < streams->ne[2]; token += params->nth) {
+        const float * x = (const float *) streams->data + token * width;
+        float * logits = (float *) dst->data + token * 8;
+        float square_sum;
+        ggml_vec_dot_f32(width, &square_sum, 0, x, 0, x, 0, 1);
+        const float scale = 1.0f / sqrtf(square_sum / width + eps);
+        for (int gate = 0; gate < 8; ++gate) {
+            float value;
+            ggml_vec_dot_f32(width, &value, 0, weight + gate * width, 0, x, 0, 1);
+            logits[gate] = value * scale + bias[gate];
+        }
+    }
+}
+
+static void ggml_compute_forward_hc4_mix(
+        const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    const struct ggml_tensor * streams = dst->src[0];
+    const int64_t width = streams->ne[0];
+    for (int64_t token = params->ith; token < streams->ne[2]; token += params->nth) {
+        const float * x = (const float *) streams->data + token * 4 * width;
+        const float * logits = (const float *) dst->src[1]->data + token * 8;
+        float * out = (float *) dst->data + token * width;
+        const float maximum = fmaxf(fmaxf(logits[0], logits[1]), fmaxf(logits[2], logits[3]));
+        const float a = expf(logits[0] - maximum);
+        const float b = expf(logits[1] - maximum);
+        const float c = expf(logits[2] - maximum);
+        const float d = expf(logits[3] - maximum);
+        const float inv_sum = 1.0f / (a + b + c + d);
+        for (int64_t i = 0; i < width; ++i) {
+            out[i] = (a * x[i] + b * x[i + width] + c * x[i + 2 * width] + d * x[i + 3 * width]) * inv_sum;
+        }
+    }
+}
+
+static void ggml_compute_forward_hc4_update(
+        const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+    const struct ggml_tensor * streams = dst->src[0];
+    const int64_t width = streams->ne[0];
+    for (int64_t token = params->ith; token < streams->ne[2]; token += params->nth) {
+        const float * logits = (const float *) dst->src[1]->data + token * 8 + 4;
+        const float * delta = (const float *) dst->src[2]->data + token * width;
+        for (int64_t stream = 0; stream < 4; ++stream) {
+            const int64_t offset = (token * 4 + stream) * width;
+            const float * x = (const float *) streams->data + offset;
+            float * out = (float *) dst->data + offset;
+            const float gate = 2.0f / (1.0f + expf(-logits[stream]));
+            for (int64_t i = 0; i < width; ++i) {
+                out[i] = x[i] + gate * delta[i];
+            }
+        }
+    }
+}
+
 // ggml_compute_forward_sum_rows
 
 static void ggml_compute_forward_sum_rows_f32(
@@ -8501,6 +8564,42 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     }
 }
 
+#if defined(__ARM_FEATURE_DOTPROD)
+// Reuse one activation across four output rows. Keep the same per-lane and
+// even/odd accumulator order as ggml_vec_dot_q8_0_q8_0's single-row path.
+static void zenz_q8_matvec_four(int64_t outputs, int64_t blocks, const block_q8_0 * weights,
+                                size_t stride, const block_q8_0 * input, float * result,
+                                int ith, int nth) {
+    const int64_t start = 4 * ((outputs / 4) * ith / nth);
+    const int64_t end = 4 * ((outputs / 4) * (ith + 1) / nth);
+    for (int64_t row = start; row < end; row += 4) {
+        float32x4_t sums[2][4] = {0};
+        const block_q8_0 * rows[4] = {
+            weights + row * stride, weights + (row + 1) * stride,
+            weights + (row + 2) * stride, weights + (row + 3) * stride,
+        };
+        for (int64_t block = 0; block < blocks; block += 2) {
+            for (int parity = 0; parity < 2; ++parity) {
+                const int64_t k = block + parity;
+                const int8x16_t x0 = vld1q_s8(input[k].qs);
+                const int8x16_t x1 = vld1q_s8(input[k].qs + 16);
+                const float input_scale = GGML_FP16_TO_FP32(input[k].d);
+                for (int output = 0; output < 4; ++output) {
+                    const block_q8_0 * weight = rows[output] + k;
+                    const int32x4_t dot = vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(weight->qs), x0),
+                                                   vld1q_s8(weight->qs + 16), x1);
+                    const float scale = GGML_FP16_TO_FP32(weight->d) * input_scale;
+                    sums[parity][output] = vmlaq_n_f32(sums[parity][output], vcvtq_f32_s32(dot), scale);
+                }
+            }
+        }
+        for (int output = 0; output < 4; ++output) {
+            result[row + output] = vaddvq_f32(sums[0][output]) + vaddvq_f32(sums[1][output]);
+        }
+    }
+}
+#endif
+
 static void ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -8629,6 +8728,30 @@ UseGgmlGemm1:;
         return;
     }
 UseGgmlGemm2:;
+#endif
+
+#if defined(__ARM_FEATURE_DOTPROD)
+    if (src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 &&
+            ne02 == 1 && ne03 == 1 && ne11 == 1 && ne12 == 1 && ne13 == 1 &&
+            ne01 % 4 == 0 && ne00 % (2 * QK8_0) == 0 &&
+            nb01 % sizeof(block_q8_0) == 0 && getenv("ZENZ_CPU_Q8_MV4")) {
+        zenz_q8_matvec_four(ne01, ne00 / QK8_0, src0->data, nb01 / sizeof(block_q8_0),
+                            params->wdata, dst->data, ith, nth);
+        return;
+    }
+#endif
+
+#if defined(ZENZ_CPU_LLAMAFILE_I8MM)
+    const bool q8_matrix = src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 &&
+                           ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1;
+    if (q8_matrix && ne11 >= 4 && ne11 % 4 == 0 && ne01 % 4 == 0 && getenv("ZENZ_CPU_Q8_I8MM")) {
+        const size_t block_size = sizeof(block_q8_0);
+        if (llamafile_sgemm(params, ne01, ne11, ne00 / QK8_0, src0->data, nb01 / block_size,
+                           params->wdata, ne00 / QK8_0, dst->data, nb1 / sizeof(float),
+                           GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_F32)) {
+            return;
+        }
+    }
 #endif
 
     // This is the size of the first dimension of the result, so we can iterate that way. (see the ASSERT above, these are the same numbers)
@@ -8767,6 +8890,34 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     }
 }
 
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+static void zenz_q8_expert_row_pairs(
+    struct ggml_tensor * dst, const struct ggml_tensor * src0,
+    const struct ggml_tensor * ids, const int64_t expert,
+    const int64_t output_start, const int64_t output_end,
+    const int64_t paired_row_end, const struct mmid_row_mapping * matrix_rows,
+    const char * weights, const char * activations, const size_t activation_stride) {
+    for (int64_t start = output_start; start < output_end; start += 32) {
+        const int64_t end = MIN(start + 32, output_end);
+        for (int64_t row = 0; row < paired_row_end; row += 2) {
+            const int32_t first = MMID_MATRIX_ROW(expert, row).i2;
+            const int32_t second = MMID_MATRIX_ROW(expert, row + 1).i2;
+            const char * x = activations + first * activation_stride;
+            const size_t dx = (size_t) (second - first) * activation_stride;
+            float * y0 = (float *) ((char *) dst->data + first * dst->nb[2]);
+            float * y1 = (float *) ((char *) dst->data + second * dst->nb[2]);
+            for (int64_t out = start; out < end; out += 2) {
+                float sums[4];
+                ggml_vec_dot_q8_0_q8_0(src0->ne[0], sums, 2, weights + out * src0->nb[1],
+                                       src0->nb[1], x, dx, 2);
+                memcpy(y0 + out, sums, 2 * sizeof(float));
+                memcpy(y1 + out, sums + 2, 2 * sizeof(float));
+            }
+        }
+    }
+}
+#endif
+
 static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
 
     void * ptr = *p;
@@ -8898,6 +9049,25 @@ static void ggml_compute_forward_mul_mat_id(
         const char * src0_cur = (const char *) src0->data + cur_a * nb02;
         const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+        const int64_t chunk_pairs = (ne01 / 2 + nth - 1) / nth;
+        const int64_t start = ith * chunk_pairs * 2;
+        const int64_t end = MIN((ith + 1) * chunk_pairs * 2, ne01);
+        if (type == GGML_TYPE_Q8_0 && n_ids == 1 && ne11 == 1 &&
+                ids->ne[1] <= 32 && cne1 >= 2 && ne01 % 2 == 0 &&
+                src1->type == GGML_TYPE_F32 && getenv("ZENZ_CPU_Q8_EXPERT_PAIRS")) {
+            const int64_t paired_rows = cne1 & ~1;
+            zenz_q8_expert_row_pairs(dst, src0, ids, cur_a, start, end, paired_rows,
+                                     matrix_rows, src0_cur, wdata, row_size);
+            if (paired_rows < cne1) {
+                ggml_compute_forward_mul_mat_id_one_chunk(
+                    dst, src0, src1, ids, cur_a, start, end, paired_rows, cne1,
+                    src0_cur, matrix_rows, row_size, src1_cont, wdata);
+            }
+            continue;
+        }
+#endif
 
         const int64_t nr0 = ne01;
         const int64_t nr1 = cne1;
@@ -13983,6 +14153,158 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_sum(params, tensor);
             } break;
+        case GGML_OP_MOE_TOP1:
+            {
+                const struct ggml_tensor * router = tensor->src[0];
+                const float * input = tensor->src[1]->data;
+                int32_t * ids = tensor->data;
+                const int64_t width = router->ne[0];
+                for (int64_t t = params->ith; t < tensor->ne[1]; t += params->nth) {
+                    float best = -INFINITY;
+                    int32_t choice = 0;
+                    for (int32_t e = 0; e < 8; ++e) {
+                        const ggml_fp16_t * w = (const ggml_fp16_t *) router->data + e * width;
+                        float score = 0.0f;
+                        for (int64_t i = 0; i < width; ++i) {
+                            score += GGML_FP16_TO_FP32(w[i]) * input[t * width + i];
+                        }
+                        if (score > best) {
+                            best = score;
+                            choice = e;
+                        }
+                    }
+                    ids[t] = choice;
+                }
+            } break;
+        case GGML_OP_MOE_SWIGLU_Q8:
+            {
+                const struct ggml_tensor * weights = tensor->src[0];
+                const float * input = tensor->src[1]->data;
+                const int32_t * ids = tensor->src[2]->data;
+                float * output = tensor->data;
+                const int64_t width = weights->ne[0];
+                const int64_t ffn = tensor->ne[0];
+                const struct ggml_type_traits_cpu * traits = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
+                float * quantized = malloc(ggml_row_size(GGML_TYPE_Q8_0, width));
+                GGML_ASSERT(quantized);
+                for (int64_t t = params->ith; t < tensor->ne[2]; t += params->nth) {
+                    GGML_ASSERT(ids[t] >= 0 && ids[t] < weights->ne[2]);
+                    traits->from_float(input + t * width, quantized, width);
+                    const char * expert = (const char *) weights->data + ids[t] * weights->nb[2];
+                    for (int64_t i = 0; i < ffn; ++i) {
+                        float gate, up;
+                        traits->vec_dot(width, &gate, 0, expert + i * weights->nb[1], 0, quantized, 0, 1);
+                        traits->vec_dot(width, &up, 0, expert + (i + ffn) * weights->nb[1], 0, quantized, 0, 1);
+                        output[t * ffn + i] = ggml_silu_f32(gate) * up;
+                    }
+                }
+                free(quantized);
+            } break;
+        case GGML_OP_MOE_DOWN_HC4:
+            {
+                const struct ggml_tensor * weights = tensor->src[0];
+                const float * input = tensor->src[1]->data;
+                const int32_t * ids = tensor->src[2]->data;
+                const float * streams = tensor->src[3]->data;
+                const float * logits = tensor->src[4]->data;
+                float * output = tensor->data;
+                const int64_t width = tensor->ne[0];
+                const int64_t ffn = weights->ne[0];
+                const struct ggml_type_traits_cpu * traits = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
+                void * quantized = malloc(ggml_row_size(GGML_TYPE_Q8_0, ffn));
+                GGML_ASSERT(quantized);
+                for (int64_t t = params->ith; t < tensor->ne[2]; t += params->nth) {
+                    GGML_ASSERT(ids[t] >= 0 && ids[t] < weights->ne[2]);
+                    traits->from_float(input + t * ffn, quantized, ffn);
+                    const char * expert = (const char *) weights->data + ids[t] * weights->nb[2];
+                    float gains[4];
+                    for (int s = 0; s < 4; ++s) {
+                        gains[s] = 2.0f / (1.0f + expf(-logits[t * 8 + 4 + s]));
+                    }
+                    for (int64_t i = 0; i < width; ++i) {
+                        float value;
+                        traits->vec_dot(ffn, &value, 0, expert + i * weights->nb[1], 0, quantized, 0, 1);
+                        for (int s = 0; s < 4; ++s) {
+                            const int64_t index = (t * 4 + s) * width + i;
+                            output[index] = streams[index] + gains[s] * value;
+                        }
+                    }
+                }
+                free(quantized);
+            } break;
+        case GGML_OP_ENGRAM_GATHER:
+            {
+                const ggml_fp16_t * table2 = tensor->src[0]->data;
+                const ggml_fp16_t * table3 = tensor->src[1]->data;
+                const ggml_fp16_t * table4 = tensor->src[2]->data;
+                const int32_t * ids = tensor->src[3]->data;
+                float * dst = tensor->data;
+                for (int64_t row = params->ith; row < tensor->ne[1]; row += params->nth) {
+                    const ggml_fp16_t * a = table2 + 32 * ids[row * 3];
+                    const ggml_fp16_t * b = table3 + 16 * ids[row * 3 + 1];
+                    const ggml_fp16_t * c = table4 + 16 * ids[row * 3 + 2];
+                    for (int j = 0; j < 32; ++j) {
+                        dst[row * 64 + j] = GGML_FP16_TO_FP32(a[j]);
+                    }
+                    for (int j = 0; j < 16; ++j) {
+                        dst[row * 64 + 32 + j] = GGML_FP16_TO_FP32(b[j]);
+                        dst[row * 64 + 48 + j] = GGML_FP16_TO_FP32(c[j]);
+                    }
+                }
+            } break;
+        case GGML_OP_ENGRAM_APPLY:
+            {
+                const float * x = tensor->src[0]->data;
+                const float * val = tensor->src[1]->data;
+                const float * query = tensor->src[2]->data;
+                const float * key = tensor->src[3]->data;
+                float * dst = tensor->data;
+                const int64_t width = tensor->ne[0];
+                for (int64_t row = params->ith; row < tensor->ne[1]; row += params->nth) {
+                    const float * q = query + row * 32;
+                    const float * k = key + row * 32;
+                    float q2 = 0.0f, k2 = 0.0f;
+                    for (int j = 0; j < 32; ++j) {
+                        q2 += q[j] * q[j];
+                        k2 += k[j] * k[j];
+                    }
+                    const float qs = 1.0f / sqrtf(q2 / 32.0f + 1e-6f);
+                    const float ks = 1.0f / sqrtf(k2 / 32.0f + 1e-6f);
+                    float dot = 0.0f;
+                    for (int j = 0; j < 32; ++j) {
+                        dot += (q[j] * qs) * (k[j] * ks);
+                    }
+                    const float gain = 2.0f / (1.0f + expf(-dot / sqrtf(32.0f)));
+                    for (int64_t j = row * width; j < (row + 1) * width; ++j) {
+                        dst[j] = x[j] + val[j] * gain;
+                    }
+                }
+            } break;
+        case GGML_OP_SWIGLU_PACKED:
+            {
+                const float * src = tensor->src[0]->data;
+                float * dst = tensor->data;
+                const int64_t width = tensor->ne[0];
+                for (int64_t row = params->ith; row < ggml_nrows(tensor); row += params->nth) {
+                    const float * gate = src + row * 2 * width;
+                    const float * up = gate + width;
+                    for (int64_t i = 0; i < width; ++i) {
+                        dst[row * width + i] = ggml_silu_f32(gate[i]) * up[i];
+                    }
+                }
+            } break;
+        case GGML_OP_HC4_ROUTER:
+            {
+                ggml_compute_forward_hc4_router(params, tensor);
+            } break;
+        case GGML_OP_HC4_MIX:
+            {
+                ggml_compute_forward_hc4_mix(params, tensor);
+            } break;
+        case GGML_OP_HC4_UPDATE:
+            {
+                ggml_compute_forward_hc4_update(params, tensor);
+            } break;
         case GGML_OP_SUM_ROWS:
             {
                 ggml_compute_forward_sum_rows(params, tensor);
@@ -14399,6 +14721,21 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_ARGMAX:
             {
                 n_tasks = 1;
+            } break;
+        case GGML_OP_MOE_TOP1:
+        case GGML_OP_MOE_SWIGLU_Q8:
+        case GGML_OP_MOE_DOWN_HC4:
+        case GGML_OP_ENGRAM_GATHER:
+        case GGML_OP_ENGRAM_APPLY:
+        case GGML_OP_SWIGLU_PACKED:
+            {
+                n_tasks = n_threads;
+            } break;
+        case GGML_OP_HC4_ROUTER:
+        case GGML_OP_HC4_MIX:
+        case GGML_OP_HC4_UPDATE:
+            {
+                n_tasks = MIN(n_threads, node->src[0]->ne[2]);
             } break;
         case GGML_OP_COUNT_EQUAL:
             {

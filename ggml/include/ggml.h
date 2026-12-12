@@ -520,6 +520,16 @@ extern "C" {
         GGML_OP_CROSS_ENTROPY_LOSS_BACK,
         GGML_OP_OPT_STEP_ADAMW,
 
+        GGML_OP_HC4_ROUTER,
+        GGML_OP_HC4_MIX,
+        GGML_OP_HC4_UPDATE,
+        GGML_OP_SWIGLU_PACKED,
+        GGML_OP_ENGRAM_GATHER,
+        GGML_OP_ENGRAM_APPLY,
+        GGML_OP_MOE_TOP1,
+        GGML_OP_MOE_SWIGLU_Q8,
+        GGML_OP_MOE_DOWN_HC4,
+
         GGML_OP_COUNT,
     };
 
@@ -906,6 +916,35 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
 
+    // Linear projection after RMS normalization of the joined F32 HC residuals.
+    GGML_API struct ggml_tensor * ggml_hc4_router(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * streams,
+            struct ggml_tensor  * weight,
+            struct ggml_tensor  * bias,
+            float                 eps);
+
+    // F32 HC residuals [width, 4, tokens] and router logits [8, tokens].
+    // Mix with softmax(logits[0:4]), or add a delta gated by 2*sigmoid(logits[4:8]).
+    // Metal returns contiguous read values followed by contiguous routing logits.
+    GGML_API struct ggml_tensor * ggml_hc4_route_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor * streams,
+            struct ggml_tensor * weight,
+            struct ggml_tensor * bias,
+            float eps);
+
+    GGML_API struct ggml_tensor * ggml_hc4_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * streams,
+            struct ggml_tensor  * logits);
+
+    GGML_API struct ggml_tensor * ggml_hc4_update(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * streams,
+            struct ggml_tensor  * logits,
+            struct ggml_tensor  * delta);
+
     // mean along rows
     GGML_API struct ggml_tensor * ggml_mean(
             struct ggml_context * ctx,
@@ -1026,6 +1065,29 @@ extern "C" {
     GGML_API struct ggml_tensor * ggml_gelu_quick_inplace(
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
+
+    GGML_API struct ggml_tensor * ggml_engram_gather(
+            struct ggml_context * ctx, struct ggml_tensor * table2, struct ggml_tensor * table3,
+            struct ggml_tensor * table4, struct ggml_tensor * ids);
+
+    GGML_API struct ggml_tensor * ggml_engram_apply(
+            struct ggml_context * ctx, struct ggml_tensor * x, struct ggml_tensor * value,
+            struct ggml_tensor * query, struct ggml_tensor * key);
+
+    GGML_API struct ggml_tensor * ggml_moe_top1(
+            struct ggml_context * ctx, struct ggml_tensor * router, struct ggml_tensor * input);
+
+    GGML_API struct ggml_tensor * ggml_moe_swiglu_q8(
+            struct ggml_context * ctx, struct ggml_tensor * experts, struct ggml_tensor * input,
+            struct ggml_tensor * ids);
+
+    GGML_API struct ggml_tensor * ggml_moe_down_hc4(
+            struct ggml_context * ctx, struct ggml_tensor * experts, struct ggml_tensor * input,
+            struct ggml_tensor * ids, struct ggml_tensor * streams, struct ggml_tensor * logits);
+
+    GGML_API struct ggml_tensor * ggml_swiglu_packed(
+            struct ggml_context * ctx,
+            struct ggml_tensor * a);
 
     GGML_API struct ggml_tensor * ggml_silu(
             struct ggml_context * ctx,

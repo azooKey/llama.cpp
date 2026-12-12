@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <functional>
@@ -535,6 +536,52 @@ llama_expert_gating_func_type gating_op,
     }
 
     return moe_out;
+}
+
+// Zenz trains Top-1 experts with unit forward gain. No softmax weights are
+// needed when exactly one expert is selected.
+static struct ggml_tensor * llm_build_zenz_top1(
+        struct ggml_context * ctx, struct llama_context & lctx,
+        struct ggml_tensor * input, const llama_layer & layer, struct ggml_tensor * streams,
+        struct ggml_tensor * write, bool & residual_applied) {
+    const auto width = input->ne[0];
+    const auto count = input->ne[1];
+    static const bool fuse_router = std::getenv("ZENZ_METAL_MOE_FUSED_ROUTER") != nullptr;
+    static const char * swiglu_limit = std::getenv("ZENZ_METAL_MOE_SWIGLU_MAX");
+    const auto * gate_weight = layer.ffn_gate_inp;
+    const auto device = gate_weight->buffer
+        ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(gate_weight->buffer)) : nullptr;
+    const bool metal = device && std::strcmp(ggml_backend_dev_name(device), "Metal") == 0;
+    struct ggml_tensor * expert;
+    if (metal && fuse_router && lctx.lora.empty() && gate_weight->type == GGML_TYPE_F16 && gate_weight->ne[1] == 8) {
+        expert = ggml_moe_top1(ctx, layer.ffn_gate_inp, input);
+    } else {
+        auto * logits = llm_build_lora_mm(lctx, ctx, layer.ffn_gate_inp, input);
+        expert = ggml_reshape_2d(ctx, ggml_argmax(ctx, logits), 1, count);
+    }
+    auto * rows = ggml_reshape_3d(ctx, input, width, 1, count);
+    static const bool pack_ffn = std::getenv("ZENZ_DISABLE_PACKED_FFN") == nullptr;
+    ggml_tensor * activated;
+    if (pack_ffn && layer.ffn_gate_up_exps && lctx.lora.empty()) {
+        if (metal && swiglu_limit && count <= std::atoi(swiglu_limit) && layer.ffn_gate_up_exps->type == GGML_TYPE_Q8_0) {
+            activated = ggml_moe_swiglu_q8(ctx, layer.ffn_gate_up_exps, input, expert);
+        } else {
+            auto * joined = llm_build_lora_mm_id(lctx, ctx, layer.ffn_gate_up_exps, rows, expert);
+            activated = ggml_swiglu_packed(ctx, joined);
+        }
+    } else {
+        auto * up = llm_build_lora_mm_id(lctx, ctx, layer.ffn_up_exps, rows, expert);
+        auto * gate = llm_build_lora_mm_id(lctx, ctx, layer.ffn_gate_exps, rows, expert);
+        activated = ggml_mul(ctx, up, ggml_silu(ctx, gate));
+    }
+    static const char * down_limit = std::getenv("ZENZ_METAL_MOE_FUSED_DOWN_MAX");
+    if (metal && down_limit && count <= std::atoi(down_limit) && lctx.lora.empty() &&
+            layer.ffn_down_exps->type == GGML_TYPE_Q8_0 && lctx.model.hparams.f_residual_scale == 0.0f) {
+        residual_applied = true;
+        return ggml_moe_down_hc4(ctx, layer.ffn_down_exps, activated, expert, streams, write);
+    }
+    auto * output = llm_build_lora_mm_id(lctx, ctx, layer.ffn_down_exps, activated, expert);
+    return ggml_reshape_2d(ctx, output, width, count);
 }
 
 static struct ggml_tensor * llm_build_kqv(
@@ -1143,6 +1190,10 @@ struct llm_build_context {
         ctx0 = ggml_init(params);
 
         lctx.inp_tokens      = nullptr;
+        lctx.inp_engram_ids = nullptr;
+        for (auto & input : lctx.inp_engram) {
+            input = nullptr;
+        }
         lctx.inp_embd        = nullptr;
         lctx.inp_pos         = nullptr;
         lctx.inp_out_ids     = nullptr;
@@ -1473,6 +1524,39 @@ struct llm_build_context {
         return lctx.inp_KQ_mask_cross;
     }
 
+    // Residual streams have layout [n_embd, 4, n_tokens]; the ordinary
+    // Llama attention, KV cache and MLP only consume one mixed stream.
+    struct ggml_tensor * build_hc4_sum(struct ggml_tensor * streams) {
+        auto * rows = ggml_cont(ctx0, ggml_permute(ctx0, streams, 1, 0, 2, 3));
+        return ggml_reshape_2d(ctx0, ggml_sum_rows(ctx0, rows), n_embd, streams->ne[2]);
+    }
+
+    struct ggml_tensor * build_hc4_read(
+            struct ggml_tensor * streams, struct ggml_tensor * router, struct ggml_tensor * bias,
+            struct ggml_tensor ** write) {
+        struct ggml_tensor * gates;
+        if (router->type == GGML_TYPE_F32 && bias->type == GGML_TYPE_F32) {
+            auto * device = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(router->buffer));
+            static const bool fuse_metal_hc4 = std::getenv("ZENZ_DISABLE_FUSED_HC4") == nullptr;
+            if (fuse_metal_hc4 && device && std::strcmp(ggml_backend_dev_name(device), "Metal") == 0) {
+                const auto channels = streams->ne[0];
+                const auto tokens = streams->ne[2];
+                auto * combined = ggml_hc4_route_mix(ctx0, streams, router, bias, hparams.f_norm_rms_eps);
+                *write = ggml_view_2d(ctx0, combined, 8, tokens, 8 * sizeof(float),
+                                     channels * tokens * sizeof(float));
+                return ggml_view_2d(ctx0, combined, channels, tokens, channels * sizeof(float), 0);
+            }
+            gates = ggml_hc4_router(ctx0, streams, router, bias, hparams.f_norm_rms_eps);
+        } else {
+            auto * joined = ggml_reshape_2d(ctx0, streams, 4 * n_embd, streams->ne[2]);
+            auto * norm = ggml_rms_norm(ctx0, joined, hparams.f_norm_rms_eps);
+            gates = ggml_add(ctx0, ggml_mul_mat(ctx0, router, norm), bias);
+        }
+
+        *write = gates;
+        return ggml_hc4_mix(ctx0, streams, gates);
+    }
+
     struct ggml_cgraph * build_llama() {
         struct ggml_cgraph * gf = ggml_new_graph_custom(ctx0, model.max_nodes(), false);
 
@@ -1487,6 +1571,11 @@ struct llm_build_context {
         struct ggml_tensor * inpL;
 
         inpL = llm_build_inp_embd(ctx0, lctx, hparams, ubatch, model.tok_embd, cb);
+        const bool hc4 = model.arch == LLM_ARCH_ZENZ_HC4;
+        if (hc4) {
+            auto * streams = ggml_new_tensor_3d(ctx0, inpL->type, n_embd, 4, n_tokens);
+            inpL = ggml_repeat(ctx0, ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens), streams);
+        }
 
         // inp_pos - contains the positions
         struct ggml_tensor * inp_pos = build_inp_pos();
@@ -1496,10 +1585,51 @@ struct llm_build_context {
 
         const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f/sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
         for (int il = 0; il < n_layer; ++il) {
+            const auto & layer = model.layers[il];
             struct ggml_tensor * inpSA = inpL;
+            struct ggml_tensor * attn_write = nullptr;
+            auto * attn_in = hc4
+                ? build_hc4_read(inpL, layer.hc_attn_router, layer.hc_attn_router_b, &attn_write)
+                : inpL;
+            if (layer.engram_tables[0]) {
+                static const bool fuse_engram = std::getenv("ZENZ_DISABLE_FUSED_ENGRAM") == nullptr;
+                if (fuse_engram && layer.engram_tables[0]->type == GGML_TYPE_F16 &&
+                    layer.engram_tables[1]->type == GGML_TYPE_F16 && layer.engram_tables[2]->type == GGML_TYPE_F16) {
+                    auto * ids = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 3, n_tokens);
+                    lctx.inp_engram_ids = ids;
+                    for (int order = 0; order < 3; ++order) {
+                        lctx.engram_bucket_mask[order] = layer.engram_tables[order]->ne[1] - 1;
+                    }
+                    ggml_set_input(ids);
+                    cb(ids, "engram_ids", -1);
+                    auto * retrieved = ggml_engram_gather(ctx0, layer.engram_tables[0], layer.engram_tables[1],
+                                                        layer.engram_tables[2], ids);
+                    auto * query = ggml_mul_mat(ctx0, layer.engram_query, attn_in);
+                    auto * key = ggml_mul_mat(ctx0, layer.engram_key, retrieved);
+                    auto * value = ggml_mul_mat(ctx0, layer.engram_value, retrieved);
+                    attn_in = ggml_engram_apply(ctx0, attn_in, value, query, key);
+                } else {
+                    ggml_tensor * retrieved = nullptr;
+                    for (int order = 0; order < 3; ++order) {
+                        auto * ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+                        lctx.inp_engram[order] = ids;
+                        lctx.engram_bucket_mask[order] = layer.engram_tables[order]->ne[1] - 1;
+                        ggml_set_input(ids);
+                        cb(ids, "engram_ids", -1);
+                        auto * rows = ggml_get_rows(ctx0, layer.engram_tables[order], ids);
+                        retrieved = retrieved ? ggml_concat(ctx0, retrieved, rows, 0) : rows;
+                    }
+                    auto * query = ggml_rms_norm(ctx0, ggml_mul_mat(ctx0, layer.engram_query, attn_in), 1e-6f);
+                    auto * key = ggml_rms_norm(ctx0, ggml_mul_mat(ctx0, layer.engram_key, retrieved), 1e-6f);
+                    auto * value = ggml_mul_mat(ctx0, layer.engram_value, retrieved);
+                    auto * score = ggml_scale(ctx0, ggml_sum_rows(ctx0, ggml_mul(ctx0, query, key)), 1.0f / sqrtf(32.0f));
+                    auto * gain = ggml_scale(ctx0, ggml_sigmoid(ctx0, score), 2.0f);
+                    attn_in = ggml_add(ctx0, attn_in, ggml_mul(ctx0, value, gain));
+                }
+            }
 
             // norm
-            cur = llm_build_norm(ctx0, inpL, hparams,
+            cur = llm_build_norm(ctx0, attn_in, hparams,
                     model.layers[il].attn_norm, NULL,
                     LLM_NORM_RMS, cb, il);
             cb(cur, "attn_norm", il);
@@ -1509,37 +1639,56 @@ struct llm_build_context {
                 // rope freq factors for llama3; may return nullptr for llama2 and other models
                 struct ggml_tensor * rope_factors = build_rope_factors(il);
 
-                // compute Q and K and RoPE them
-                struct ggml_tensor * Qcur = llm_build_lora_mm(lctx, ctx0, model.layers[il].wq, cur);
-                cb(Qcur, "Qcur", il);
-                if (model.layers[il].bq) {
-                    Qcur = ggml_add(ctx0, Qcur, model.layers[il].bq);
+                struct ggml_tensor * Qcur;
+                struct ggml_tensor * Kcur;
+                struct ggml_tensor * Vcur;
+                static const bool pack_qkv = std::getenv("ZENZ_DISABLE_PACKED_QKV") == nullptr;
+                if (hc4 && pack_qkv && layer.wqkv && lctx.lora.empty() &&
+                    !layer.bq && !layer.bk && !layer.bv) {
+                    auto * combined = llm_build_lora_mm(lctx, ctx0, layer.wqkv, cur);
+                    const size_t head_stride = n_embd_head * combined->nb[0];
+                    Qcur = ggml_view_3d(ctx0, combined, n_embd_head, n_head, n_tokens,
+                                       head_stride, combined->nb[1], 0);
+                    Kcur = ggml_view_3d(ctx0, combined, n_embd_head, n_head_kv, n_tokens,
+                                       head_stride, combined->nb[1], n_head * head_stride);
+                    Vcur = ggml_view_2d(ctx0, combined, n_head_kv * n_embd_head, n_tokens, combined->nb[1],
+                                       (n_head + n_head_kv) * head_stride);
+                } else {
+                    // compute Q and K and RoPE them
+                    Qcur = llm_build_lora_mm(lctx, ctx0, model.layers[il].wq, cur);
                     cb(Qcur, "Qcur", il);
-                }
+                    if (model.layers[il].bq) {
+                        Qcur = ggml_add(ctx0, Qcur, model.layers[il].bq);
+                        cb(Qcur, "Qcur", il);
+                    }
 
-                struct ggml_tensor * Kcur = llm_build_lora_mm(lctx, ctx0, model.layers[il].wk, cur);
-                cb(Kcur, "Kcur", il);
-                if (model.layers[il].bk) {
-                    Kcur = ggml_add(ctx0, Kcur, model.layers[il].bk);
+                    Kcur = llm_build_lora_mm(lctx, ctx0, model.layers[il].wk, cur);
                     cb(Kcur, "Kcur", il);
-                }
+                    if (model.layers[il].bk) {
+                        Kcur = ggml_add(ctx0, Kcur, model.layers[il].bk);
+                        cb(Kcur, "Kcur", il);
+                    }
 
-                struct ggml_tensor * Vcur = llm_build_lora_mm(lctx, ctx0, model.layers[il].wv, cur);
-                cb(Vcur, "Vcur", il);
-                if (model.layers[il].bv) {
-                    Vcur = ggml_add(ctx0, Vcur, model.layers[il].bv);
+                    Vcur = llm_build_lora_mm(lctx, ctx0, model.layers[il].wv, cur);
                     cb(Vcur, "Vcur", il);
+                    if (model.layers[il].bv) {
+                        Vcur = ggml_add(ctx0, Vcur, model.layers[il].bv);
+                        cb(Vcur, "Vcur", il);
+                    }
+
+                    Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens);
+                    Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
                 }
 
                 Qcur = ggml_rope_ext(
-                    ctx0, ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens), inp_pos, rope_factors,
+                    ctx0, Qcur, inp_pos, rope_factors,
                     n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
                     ext_factor, attn_factor, beta_fast, beta_slow
                 );
                 cb(Qcur, "Qcur", il);
 
                 Kcur = ggml_rope_ext(
-                    ctx0, ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), inp_pos, rope_factors,
+                    ctx0, Kcur, inp_pos, rope_factors,
                     n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
                     ext_factor, attn_factor, beta_fast, beta_slow
                 );
@@ -1554,8 +1703,14 @@ struct llm_build_context {
                 // skip computing output for unused tokens
                 struct ggml_tensor * inp_out_ids = build_inp_out_ids();
                 n_tokens = n_outputs;
-                cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
-                inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+                cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+                if (hc4) {
+                    auto * flat = ggml_reshape_2d(ctx0, inpSA, 4 * n_embd, inpSA->ne[2]);
+                    inpSA = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, flat, inp_out_ids), n_embd, 4, n_outputs);
+                    attn_write = ggml_get_rows(ctx0, attn_write, inp_out_ids);
+                } else {
+                    inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+                }
             }
 
             // For Granite architecture
@@ -1563,32 +1718,47 @@ struct llm_build_context {
                 cur = ggml_scale(ctx0, cur, hparams.f_residual_scale);
             }
 
-            struct ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
+            struct ggml_tensor * ffn_inp = hc4
+                ? ggml_hc4_update(ctx0, inpSA, attn_write, cur)
+                : ggml_add(ctx0, cur, inpSA);
             cb(ffn_inp, "ffn_inp", il);
+            struct ggml_tensor * ffn_write = nullptr;
+            auto * ffn_read = hc4
+                ? build_hc4_read(ffn_inp, layer.hc_ffn_router, layer.hc_ffn_router_b, &ffn_write)
+                : ffn_inp;
 
             // feed-forward network
+            bool ffn_residual_applied = false;
             if (model.layers[il].ffn_gate_inp == nullptr) {
 
-                cur = llm_build_norm(ctx0, ffn_inp, hparams,
+                cur = llm_build_norm(ctx0, ffn_read, hparams,
                         model.layers[il].ffn_norm, NULL,
                         LLM_NORM_RMS, cb, il);
                 cb(cur, "ffn_norm", il);
 
-                cur = llm_build_ffn(ctx0, lctx, cur,
-                        model.layers[il].ffn_up,   model.layers[il].ffn_up_b,   NULL,
-                        model.layers[il].ffn_gate, model.layers[il].ffn_gate_b, NULL,
-                        model.layers[il].ffn_down, model.layers[il].ffn_down_b, NULL,
-                        NULL,
-                        LLM_FFN_SILU, LLM_FFN_PAR, cb, il);
+                static const bool pack_ffn = std::getenv("ZENZ_DISABLE_PACKED_FFN") == nullptr;
+                if (hc4 && pack_ffn && layer.ffn_gate_up && !layer.ffn_gate_b &&
+                    !layer.ffn_up_b && !layer.ffn_down_b && lctx.lora.empty()) {
+                    auto * joined = llm_build_lora_mm(lctx, ctx0, layer.ffn_gate_up, cur);
+                    cur = llm_build_lora_mm(lctx, ctx0, layer.ffn_down, ggml_swiglu_packed(ctx0, joined));
+                } else {
+                    cur = llm_build_ffn(ctx0, lctx, cur,
+                            model.layers[il].ffn_up,   model.layers[il].ffn_up_b,   NULL,
+                            model.layers[il].ffn_gate, model.layers[il].ffn_gate_b, NULL,
+                            model.layers[il].ffn_down, model.layers[il].ffn_down_b, NULL,
+                            NULL,
+                            LLM_FFN_SILU, LLM_FFN_PAR, cb, il);
+                }
                 cb(cur, "ffn_out", il);
             } else {
                 // MoE branch
-                cur = llm_build_norm(ctx0, ffn_inp, hparams,
+                cur = llm_build_norm(ctx0, ffn_read, hparams,
                         model.layers[il].ffn_norm, NULL,
                         LLM_NORM_RMS, cb, il);
                 cb(cur, "ffn_norm", il);
 
-                cur = llm_build_moe_ffn(ctx0, lctx, cur,
+                cur = hc4 ? llm_build_zenz_top1(ctx0, lctx, cur, layer, ffn_inp, ffn_write, ffn_residual_applied)
+                          : llm_build_moe_ffn(ctx0, lctx, cur,
                         model.layers[il].ffn_gate_inp,
                         model.layers[il].ffn_up_exps,
                         model.layers[il].ffn_gate_exps,
@@ -1607,7 +1777,9 @@ struct llm_build_context {
                 cur = ggml_scale(ctx0, cur, hparams.f_residual_scale);
             }
 
-            cur = ggml_add(ctx0, cur, ffn_inp);
+            if (!ffn_residual_applied) {
+                cur = hc4 ? ggml_hc4_update(ctx0, ffn_inp, ffn_write, cur) : ggml_add(ctx0, cur, ffn_inp);
+            }
             cb(cur, "ffn_out", il);
 
             cur = lctx.cvec.apply_to(ctx0, cur, il);
@@ -1617,7 +1789,7 @@ struct llm_build_context {
             inpL = cur;
         }
 
-        cur = inpL;
+        cur = hc4 ? ggml_scale(ctx0, build_hc4_sum(inpL), 0.25f) : inpL;
 
         cur = llm_build_norm(ctx0, cur, hparams,
                 model.output_norm, NULL,
@@ -8191,6 +8363,7 @@ static struct ggml_cgraph * llama_build_graph(
     llm.init();
 
     switch (model.arch) {
+        case LLM_ARCH_ZENZ_HC4:
         case LLM_ARCH_LLAMA:
         case LLM_ARCH_MINICPM:
         case LLM_ARCH_GRANITE:
@@ -8607,6 +8780,10 @@ static int llama_decode_impl(
         lctx.t_compute_start_us = ggml_time_us();
     }
     auto & kv_self = lctx.kv_self;
+    if (kv_self.track_token_ids && (!batch.token || !cparams.causal_attn)) {
+        LLAMA_LOG_ERROR("%s: Engram requires a causal batch of token IDs\n", __func__);
+        return -1;
+    }
     llama_kv_slot_restorer kv_slot_restorer(kv_self);
 
     const int64_t n_embd  = hparams.n_embd;
@@ -8835,6 +9012,11 @@ static int llama_encode_impl(
            llama_batch   inp_batch) {
 
     lctx.is_encoding = true;
+
+    if (lctx.kv_self.track_token_ids) {
+        LLAMA_LOG_ERROR("%s: Engram is only supported by causal decode\n", __func__);
+        return -1;
+    }
 
     if (inp_batch.n_tokens == 0) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);

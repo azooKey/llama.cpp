@@ -613,7 +613,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
         // TODO: avoid hardcoded tensor names - use the TN_* constants
         if (name.find("attn_v.weight")   != std::string::npos ||
-            name.find("attn_qkv.weight") != std::string::npos ||
+            (model.arch != LLM_ARCH_ZENZ_HC4 && name.find("attn_qkv.weight") != std::string::npos) ||
             name.find("attn_kv_b.weight")!= std::string::npos) {
             ++qs.n_attention_wv;
         } else if (name == LLM_TN(model.arch)(LLM_TENSOR_OUTPUT, "weight")) {
@@ -763,6 +763,11 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         quantize &= name.find("time_mix_decay_w1.weight") == std::string::npos;
         quantize &= name.find("time_mix_decay_w2.weight") == std::string::npos;
         quantize &= name.find("time_mix_lerp_fused.weight") == std::string::npos;
+
+        // Keep the narrow HC gate projections at the source precision.
+        quantize &= name.find(".hc_attn_router.weight") == std::string::npos;
+        quantize &= name.find(".hc_ffn_router.weight") == std::string::npos;
+        quantize &= name.find(".engram_") == std::string::npos;
 
         // do not quantize relative position bias (T5)
         quantize &= name.find("attn_rel_b.weight") == std::string::npos;

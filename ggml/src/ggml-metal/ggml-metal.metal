@@ -909,6 +909,185 @@ kernel void kernel_silu_4(
     dst[tpig] = x / (1.0f + exp(-x));
 }
 
+kernel void kernel_moe_top1(
+        device const half * router [[buffer(0)]],
+        device const float * input [[buffer(1)]],
+        device int * ids [[buffer(2)]],
+        constant uint & width [[buffer(3)]],
+        uint token [[threadgroup_position_in_grid]],
+        uint expert [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scores[8];
+    device const float * x = input + token * width;
+    device const half * w = router + expert * width;
+    float value = 0.0f;
+    for (uint i = lane; i < width; i += 32) {
+        value += x[i] * float(w[i]);
+    }
+    const float score = simd_sum(value);
+    if (lane == 0) {
+        scores[expert] = score;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0 && expert == 0) {
+        uint best = 0;
+        for (uint i = 1; i < 8; ++i) {
+            if (scores[i] > scores[best]) {
+                best = i;
+            }
+        }
+        ids[token] = best;
+    }
+}
+
+kernel void kernel_moe_swiglu_q8(
+        device const block_q8_0 * experts [[buffer(0)]],
+        device const float * input [[buffer(1)]],
+        device const int * ids [[buffer(2)]],
+        device float * output [[buffer(3)]],
+        constant uint & width [[buffer(4)]],
+        constant uint & ffn [[buffer(5)]],
+        uint3 group [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const uint token = group.y;
+    const uint first_row = group.x * 8 + sg * 4;
+    const uint blocks = width / QK8_0;
+    const uint chunk = (lane % 4) * 8;
+    device const float * x = input + token * width;
+    device const block_q8_0 * gate = experts + (uint(ids[token]) * 2 * ffn + first_row) * blocks;
+    device const block_q8_0 * up = gate + ffn * blocks;
+    float gate_sums[4] = {0.0f};
+    float up_sums[4] = {0.0f};
+
+    for (uint block = lane / 4; block < blocks; block += 8) {
+        float values[8];
+        for (uint i = 0; i < 8; ++i) {
+            values[i] = x[block * QK8_0 + chunk + i];
+        }
+        for (uint row = 0; row < 4 && first_row + row < ffn; ++row) {
+            const uint index = row * blocks + block;
+            float gate_dot = 0.0f;
+            float up_dot = 0.0f;
+            for (uint i = 0; i < 8; ++i) {
+                gate_dot += float(gate[index].qs[chunk + i]) * values[i];
+                up_dot += float(up[index].qs[chunk + i]) * values[i];
+            }
+            gate_sums[row] += gate_dot * float(gate[index].d);
+            up_sums[row] += up_dot * float(up[index].d);
+        }
+    }
+
+    for (uint row = 0; row < 4; ++row) {
+        const float g = simd_sum(gate_sums[row]);
+        const float u = simd_sum(up_sums[row]);
+        if (lane == 0 && first_row + row < ffn) {
+            output[token * ffn + first_row + row] = (g / (1.0f + exp(-g))) * u;
+        }
+    }
+}
+
+kernel void kernel_moe_down_hc4(
+        device const block_q8_0 * experts [[buffer(0)]],
+        device const float * input [[buffer(1)]],
+        device const int * ids [[buffer(2)]],
+        device const float * streams [[buffer(3)]],
+        device const float4 * logits [[buffer(4)]],
+        device float * output [[buffer(5)]],
+        constant uint & ffn [[buffer(6)]],
+        constant uint & width [[buffer(7)]],
+        uint3 group [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const uint token = group.y;
+    const uint first_row = group.x * 8 + sg * 4;
+    const uint blocks = ffn / QK8_0;
+    const uint chunk = (lane % 4) * 8;
+    device const float * x = input + token * ffn;
+    device const block_q8_0 * down = experts + (uint(ids[token]) * width + first_row) * blocks;
+    float sums[4] = {0.0f};
+
+    for (uint block = lane / 4; block < blocks; block += 8) {
+        float values[8];
+        for (uint i = 0; i < 8; ++i) {
+            values[i] = x[block * QK8_0 + chunk + i];
+        }
+        for (uint row = 0; row < 4 && first_row + row < width; ++row) {
+            const uint index = row * blocks + block;
+            float value = 0.0f;
+            for (uint i = 0; i < 8; ++i) {
+                value += float(down[index].qs[chunk + i]) * values[i];
+            }
+            sums[row] += value * float(down[index].d);
+        }
+    }
+
+    const float4 gains = 2.0f / (1.0f + exp(-logits[token * 2 + 1]));
+    for (uint row = 0; row < 4; ++row) {
+        const float value = simd_sum(sums[row]);
+        if (lane == 0 && first_row + row < width) {
+            for (uint s = 0; s < 4; ++s) {
+                const uint index = (token * 4 + s) * width + first_row + row;
+                output[index] = streams[index] + value * gains[s];
+            }
+        }
+    }
+}
+
+kernel void kernel_engram_gather(
+        device const half * table2 [[buffer(0)]],
+        device const half * table3 [[buffer(1)]],
+        device const half * table4 [[buffer(2)]],
+        device const int * ids [[buffer(3)]],
+        device float * dst [[buffer(4)]],
+        uint row [[threadgroup_position_in_grid]],
+        uint i [[thread_position_in_threadgroup]]) {
+    half entry;
+    if (i < 32) {
+        entry = table2[32 * ids[row * 3] + i];
+    } else if (i < 48) {
+        entry = table3[16 * ids[row * 3 + 1] + i - 32];
+    } else {
+        entry = table4[16 * ids[row * 3 + 2] + i - 48];
+    }
+    dst[row * 64 + i] = float(entry);
+}
+
+kernel void kernel_engram_apply(
+        device const float * x [[buffer(0)]],
+        device const float * value [[buffer(1)]],
+        device const float * query [[buffer(2)]],
+        device const float * key [[buffer(3)]],
+        device float * dst [[buffer(4)]],
+        constant uint & width [[buffer(5)]],
+        uint row [[threadgroup_position_in_grid]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const float q = query[row * 32 + lane];
+    const float k = key[row * 32 + lane];
+    const float qs = rsqrt(simd_sum(q * q) / 32.0f + 1e-6f);
+    const float ks = rsqrt(simd_sum(k * k) / 32.0f + 1e-6f);
+    const float scaled = simd_sum((q * qs) * (k * ks)) * (1.0f / sqrt(32.0f));
+    const float gain = 2.0f / (1.0f + exp(-scaled));
+    for (uint i = lane; i < width; i += 32) {
+        const uint j = row * width + i;
+        dst[j] = x[j] + value[j] * gain;
+    }
+}
+
+kernel void kernel_swiglu_packed(
+        device const float4 * src [[buffer(0)]],
+        device       float4 * dst [[buffer(1)]],
+        constant uint & width [[buffer(2)]],
+        constant uint & count [[buffer(3)]],
+        uint i [[thread_position_in_grid]]) {
+    if (i >= count) {
+        return;
+    }
+    const uint offset = (i / width) * (2 * width) + i % width;
+    const float4 gate = src[offset];
+    dst[i] = (gate / (1.0f + exp(-gate))) * src[offset + width];
+}
+
 kernel void kernel_elu(
         device const float * src0,
         device       float * dst,
@@ -943,6 +1122,116 @@ kernel void kernel_cos(
         device       float * dst,
         uint tpig[[thread_position_in_grid]]) {
     dst[tpig] = cos(src0[tpig]);
+}
+
+kernel void kernel_hc4_router(
+        device const float * streams [[buffer(0)]],
+        device const float * weight  [[buffer(1)]],
+        device const float * bias    [[buffer(2)]],
+        device       float * dst     [[buffer(3)]],
+        constant      uint & width   [[buffer(4)]],
+        constant     float & eps     [[buffer(5)]],
+        uint token [[threadgroup_position_in_grid]],
+        uint gate [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]],
+        uint simd_width [[threads_per_simdgroup]]) {
+    device const float * x = streams + token * width;
+    device const float * w = weight + gate * width;
+    float squares = 0.0f;
+    float value = 0.0f;
+    for (uint i = lane; i < width; i += simd_width) {
+        squares += x[i] * x[i];
+        value += x[i] * w[i];
+    }
+    const float scale = rsqrt(simd_sum(squares) / width + eps);
+    const float projected = simd_sum(value);
+    if (lane == 0) {
+        dst[token * 8 + gate] = projected * scale + bias[gate];
+    }
+}
+
+kernel void kernel_hc4_route_mix(
+        device const float * streams [[buffer(0)]],
+        device const float * weight  [[buffer(1)]],
+        device const float * bias    [[buffer(2)]],
+        device       float * dst     [[buffer(3)]],
+        constant      uint & width   [[buffer(4)]],
+        constant     float & eps     [[buffer(5)]],
+        constant      uint & tokens  [[buffer(6)]],
+        uint token [[threadgroup_position_in_grid]],
+        uint gate [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]],
+        uint tid [[thread_position_in_threadgroup]],
+        uint group_size [[threads_per_threadgroup]],
+        uint simd_width [[threads_per_simdgroup]]) {
+    threadgroup float scores[8];
+    device const float * x = streams + token * width;
+    device const float * w = weight + gate * width;
+    const uint channels = width / 4;
+    float squares = 0.0f;
+    float value = 0.0f;
+    for (uint i = lane; i < width; i += simd_width) {
+        squares += x[i] * x[i];
+        value += x[i] * w[i];
+    }
+    const float scale = rsqrt(simd_sum(squares) / width + eps);
+    const float projected = simd_sum(value);
+    if (lane == 0) {
+        const float logit = projected * scale + bias[gate];
+        scores[gate] = logit;
+        dst[channels * tokens + token * 8 + gate] = logit;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float4 read_logits = float4(scores[0], scores[1], scores[2], scores[3]);
+    const float maximum = max(max(read_logits.x, read_logits.y), max(read_logits.z, read_logits.w));
+    const float4 weights = exp(read_logits - maximum);
+    const float inv_sum = 1.0f / (weights.x + weights.y + weights.z + weights.w);
+    for (uint i = tid; i < channels; i += group_size) {
+        const float4 streams_at_i = float4(x[i], x[i + channels], x[i + 2 * channels], x[i + 3 * channels]);
+        dst[token * channels + i] = dot(streams_at_i, weights) * inv_sum;
+    }
+}
+
+kernel void kernel_hc4_mix(
+        device const float * streams [[buffer(0)]],
+        device const float * logits  [[buffer(1)]],
+        device       float * dst     [[buffer(2)]],
+        constant      uint & width   [[buffer(3)]],
+        uint token [[threadgroup_position_in_grid]],
+        uint lane [[thread_position_in_threadgroup]],
+        uint group_size [[threads_per_threadgroup]]) {
+    const float4 scores = ((device const float4 *) logits)[token * 2];
+    const float maximum = max(max(scores.x, scores.y), max(scores.z, scores.w));
+    const float4 weights = exp(scores - maximum);
+    const float inv_sum = 1.0f / (weights.x + weights.y + weights.z + weights.w);
+    const uint offset = token * 4 * width;
+    for (uint i = lane; i < width; i += group_size) {
+        const float4 x = float4(streams[offset + i], streams[offset + i + width],
+                                streams[offset + i + 2 * width], streams[offset + i + 3 * width]);
+        dst[token * width + i] = dot(x, weights) * inv_sum;
+    }
+}
+
+kernel void kernel_hc4_update(
+        device const float * streams [[buffer(0)]],
+        device const float * logits  [[buffer(1)]],
+        device       float * dst     [[buffer(2)]],
+        constant      uint & width   [[buffer(3)]],
+        device const float * delta   [[buffer(4)]],
+        uint token [[threadgroup_position_in_grid]],
+        uint lane [[thread_position_in_threadgroup]],
+        uint group_size [[threads_per_threadgroup]]) {
+    const float4 scores = ((device const float4 *) logits)[token * 2 + 1];
+    const float4 gates = 2.0f / (1.0f + exp(-scores));
+    const uint offset = token * 4 * width;
+    for (uint i = lane; i < width; i += group_size) {
+        const float value = delta[token * width + i];
+        for (uint stream = 0; stream < 4; ++stream) {
+            const uint index = offset + stream * width + i;
+            dst[index] = streams[index] + value * gates[stream];
+        }
+    }
 }
 
 kernel void kernel_sum_rows(
@@ -3523,6 +3812,7 @@ kernel void kernel_flash_attn_ext(
 
 typedef decltype(kernel_flash_attn_ext<FA_TYPES, half4x4, 1, dequantize_f16, half4x4, 1, dequantize_f16, 64>) flash_attn_ext_t;
 
+template [[host_name("kernel_flash_attn_ext_f16_h32" )]]  kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, half4x4,    1, dequantize_f16,  half4x4,    1, dequantize_f16,  32>;
 template [[host_name("kernel_flash_attn_ext_f16_h64" )]]  kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, half4x4,    1, dequantize_f16,  half4x4,    1, dequantize_f16,  64>;
 template [[host_name("kernel_flash_attn_ext_f16_h80" )]]  kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, half4x4,    1, dequantize_f16,  half4x4,    1, dequantize_f16,  80>;
 template [[host_name("kernel_flash_attn_ext_f16_h96" )]]  kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, half4x4,    1, dequantize_f16,  half4x4,    1, dequantize_f16,  96>;
@@ -3898,6 +4188,63 @@ kernel void kernel_flash_attn_ext_vec(
         for (short i = tiisg; i < D16; i += NW) {
             dst44[((uint64_t)iq3*args.ne2*args.ne1 + iq2 + (uint64_t)iq1*args.ne1)*D16 + i] = (float4x4) sr4x4[i]/S;
         }
+    }
+}
+
+kernel void kernel_flash_attn_ext_short_h32(
+        constant ggml_metal_kargs_flash_attn_ext & args [[buffer(0)]],
+        device const char * q [[buffer(1)]],
+        device const char * k [[buffer(2)]],
+        device const char * v [[buffer(3)]],
+        device const half * mask [[buffer(4)]],
+        device float * dst [[buffer(5)]],
+        uint3 group [[threadgroup_position_in_grid]],
+        uint3 position [[thread_position_in_threadgroup]],
+        uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const uint tid = position.x;
+    threadgroup float weights[128];
+    threadgroup float partials[4];
+    threadgroup float query[32];
+    const uint kv_head = group.x / (args.ne02 / args.ne_12_2);
+    const uint kv_batch = group.y / (args.ne03 / args.ne_12_3);
+    device const float * q_head = (device const float *)(q + group.x * args.nb02 + group.y * args.nb03);
+    device const char * k_base = k + kv_head * args.nb_12_2 + kv_batch * args.nb_12_3;
+    device const char * v_base = v + kv_head * args.nb_12_2 + kv_batch * args.nb_12_3;
+    if (tid < 32) {
+        query[tid] = q_head[tid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float score = -INFINITY;
+    if (tid < uint(args.ne11) && isfinite(float(mask[tid]))) {
+        device const half4 * key = (device const half4 *)(k_base + tid * args.nb_12_1);
+        float dot_product = 0.0f;
+        for (uint i = 0; i < 8; ++i) {
+            float4 q4 = float4(query[i * 4], query[i * 4 + 1], query[i * 4 + 2], query[i * 4 + 3]);
+            dot_product += dot(q4, float4(key[i]));
+        }
+        score = dot_product * args.scale + float(mask[tid]);
+    }
+    const float group_max = simd_max(score);
+    if (lane == 0) partials[sg] = group_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float max_score = max(max(partials[0], partials[1]), max(partials[2], partials[3]));
+    const float weight = exp(score - max_score);
+    weights[tid] = weight;
+    const float group_sum = simd_sum(weight);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) partials[sg] = group_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 32) {
+        float output = 0.0f;
+        for (uint row = 0; row < uint(args.ne11); ++row) {
+            device const half * val = (device const half *)(v_base + row * args.nb_12_1);
+            output += weights[row] * float(val[tid]);
+        }
+        const float sum = partials[0] + partials[1] + partials[2] + partials[3];
+        dst[(group.y * args.ne2 * args.ne1 + group.x) * 32 + tid] = output / sum;
     }
 }
 

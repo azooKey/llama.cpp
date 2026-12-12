@@ -13,6 +13,7 @@ struct llama_kv_cell {
     llama_pos delta = 0;
     int32_t   src   = -1; // used by recurrent state models to copy states
     int32_t   tail  = -1;
+    llama_token token = LLAMA_TOKEN_NULL;
 
     std::set<llama_seq_id> seq_id;
 
@@ -36,6 +37,7 @@ struct llama_kv_cache {
     bool recurrent = false; // with recurrent state models, a cell can hold the state for more than one past token
     bool v_trans   = true;  // the value tensor is transposed
     bool can_shift = false;
+    bool track_token_ids = false; // required by the Engram hash
 
     // Note: The value of head isn't only used to optimize searching
     // for a free KV slot. llama_decode_impl also uses it, so it

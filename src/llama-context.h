@@ -93,6 +93,9 @@ struct llama_context {
 
     // input tensors
     struct ggml_tensor * inp_tokens;        // I32 [n_batch]
+    struct ggml_tensor * inp_engram[3] = {};
+    struct ggml_tensor * inp_engram_ids = nullptr;
+    uint32_t engram_bucket_mask[3] = {};
     struct ggml_tensor * inp_embd;          // F32 [n_embd, n_batch]
     struct ggml_tensor * inp_pos;           // I32 [n_batch]
     struct ggml_tensor * inp_out_ids;       // I32 [n_outputs]

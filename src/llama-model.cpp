@@ -486,7 +486,7 @@ void llama_model::load_hparams(llama_model_loader & ml) {
 
         ml.get_key(LLM_KV_ROPE_DIMENSION_COUNT, hparams.n_rot, false);
 
-        if (arch == LLM_ARCH_LLAMA || arch == LLM_ARCH_DECI || arch == LLM_ARCH_FALCON) {
+        if (arch == LLM_ARCH_LLAMA || arch == LLM_ARCH_ZENZ_HC4 || arch == LLM_ARCH_DECI || arch == LLM_ARCH_FALCON) {
             if (hparams.n_rot != hparams.n_embd_head_k) {
                 throw std::runtime_error(format("invalid n_rot: %u, expected %u", hparams.n_rot, hparams.n_embd_head_k));
             }
@@ -503,6 +503,15 @@ void llama_model::load_hparams(llama_model_loader & ml) {
 
     // arch-specific KVs
     switch (arch) {
+        case LLM_ARCH_ZENZ_HC4:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                if ((hparams.n_expert != 0 && hparams.n_expert_used != 1) || hparams.n_embd_head_k != hparams.n_embd_head_v ||
+                        hparams.rope_scaling_type_train == LLAMA_ROPE_SCALING_TYPE_LONGROPE) {
+                    throw std::runtime_error("zenz-hc4 requires Top-1 routing when experts are present and equal key/value head widths");
+                }
+                type = LLM_TYPE_UNKNOWN;
+            } break;
         case LLM_ARCH_LLAMA:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -1506,6 +1515,7 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         // TODO: move to a separate function
         const auto tn = LLM_TN(arch);
         switch (arch) {
+            case LLM_ARCH_ZENZ_HC4:
             case LLM_ARCH_LLAMA:
             case LLM_ARCH_REFACT:
             case LLM_ARCH_MINICPM:
@@ -1549,7 +1559,43 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                             layer.rope_freqs = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight", i), {n_rot/2}, TENSOR_NOT_REQUIRED | (i != 0 ? TENSOR_DUPLICATED : 0));
                         }
 
-                        if (n_expert == 0) {
+                        if (arch == LLM_ARCH_ZENZ_HC4) {
+                            layer.wqkv = create_tensor(tn(LLM_TENSOR_ATTN_QKV, "weight", i),
+                                {n_embd, n_embd_head_k * n_head + n_embd_k_gqa + n_embd_v_gqa},
+                                TENSOR_NOT_REQUIRED);
+                            layer.hc_attn_router   = create_tensor(tn(LLM_TENSOR_HC_ATTN_ROUTER, "weight", i), {4 * n_embd, 8}, 0);
+                            layer.hc_attn_router_b = create_tensor(tn(LLM_TENSOR_HC_ATTN_ROUTER, "bias",   i), {8}, 0);
+                            layer.hc_ffn_router    = create_tensor(tn(LLM_TENSOR_HC_FFN_ROUTER,  "weight", i), {4 * n_embd, 8}, 0);
+                            layer.hc_ffn_router_b  = create_tensor(tn(LLM_TENSOR_HC_FFN_ROUTER,  "bias",   i), {8}, 0);
+                            if (ml.get_tensor_meta(tn(LLM_TENSOR_ENGRAM_TABLE2, "weight", i).str().c_str())) {
+                                const llm_tensor names[] = {
+                                    LLM_TENSOR_ENGRAM_TABLE2, LLM_TENSOR_ENGRAM_TABLE3, LLM_TENSOR_ENGRAM_TABLE4,
+                                };
+                                const int64_t widths[] = {32, 16, 16};
+                                for (int order = 0; order < 3; ++order) {
+                                    auto name = tn(names[order], "weight", i);
+                                    auto * meta = ml.get_tensor_meta(name.str().c_str());
+                                    GGML_ASSERT(meta != nullptr && meta->ne[0] == widths[order]);
+                                    layer.engram_tables[order] = create_tensor(name, { widths[order], meta->ne[1] }, 0);
+                                }
+                                layer.engram_query = create_tensor(tn(LLM_TENSOR_ENGRAM_QUERY, "weight", i), {n_embd, 32}, 0);
+                                layer.engram_key = create_tensor(tn(LLM_TENSOR_ENGRAM_KEY, "weight", i), {64, 32}, 0);
+                                layer.engram_value = create_tensor(tn(LLM_TENSOR_ENGRAM_VALUE, "weight", i), {64, n_embd}, 0);
+                            }
+                        }
+
+                        const bool experts = n_expert > 0 && (arch != LLM_ARCH_ZENZ_HC4 ||
+                            ml.get_tensor_meta(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i).str().c_str()));
+                        if (arch == LLM_ARCH_ZENZ_HC4) {
+                            if (experts) {
+                                layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i),
+                                    {n_embd, 2 * n_ff, n_expert}, TENSOR_NOT_REQUIRED);
+                            } else {
+                                layer.ffn_gate_up = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP, "weight", i),
+                                    {n_embd, 2 * n_ff}, TENSOR_NOT_REQUIRED);
+                            }
+                        }
+                        if (!experts) {
                             layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd,   n_ff}, 0);
                             layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {  n_ff, n_embd}, 0);
                             layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd,   n_ff}, 0);
@@ -3884,6 +3930,7 @@ enum llama_rope_type llama_model_rope_type(const struct llama_model * model) {
             return LLAMA_ROPE_TYPE_NONE;
 
         // use what we call a normal RoPE, operating on pairs of consecutive head values
+        case LLM_ARCH_ZENZ_HC4:
         case LLM_ARCH_LLAMA:
         case LLM_ARCH_DECI:
         case LLM_ARCH_BAICHUAN:

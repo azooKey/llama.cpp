@@ -336,6 +336,7 @@ enum ggml_metal_kernel_type {
     GGML_METAL_KERNEL_TYPE_ARGSORT_F32_I32_ASC,
     GGML_METAL_KERNEL_TYPE_ARGSORT_F32_I32_DESC,
     GGML_METAL_KERNEL_TYPE_LEAKY_RELU_F32,
+    GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_F16_H32,
     GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_F16_H64,
     GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_F16_H80,
     GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_F16_H96,
@@ -378,6 +379,7 @@ enum ggml_metal_kernel_type {
     GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_Q8_0_H112,
     GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_Q8_0_H128,
     GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_Q8_0_H256,
+    GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_SHORT_H32,
     GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_VEC_F16_H128,
     GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_VEC_BF16_H128,
     GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_VEC_Q4_0_H128,
@@ -422,6 +424,16 @@ enum ggml_metal_kernel_type {
     GGML_METAL_KERNEL_TYPE_SQRT,
     GGML_METAL_KERNEL_TYPE_SIN,
     GGML_METAL_KERNEL_TYPE_COS,
+    GGML_METAL_KERNEL_TYPE_MOE_TOP1,
+    GGML_METAL_KERNEL_TYPE_MOE_SWIGLU_Q8,
+    GGML_METAL_KERNEL_TYPE_MOE_DOWN_HC4,
+    GGML_METAL_KERNEL_TYPE_ENGRAM_GATHER,
+    GGML_METAL_KERNEL_TYPE_ENGRAM_APPLY,
+    GGML_METAL_KERNEL_TYPE_SWIGLU_PACKED,
+    GGML_METAL_KERNEL_TYPE_HC4_ROUTER,
+    GGML_METAL_KERNEL_TYPE_HC4_ROUTE_MIX,
+    GGML_METAL_KERNEL_TYPE_HC4_MIX,
+    GGML_METAL_KERNEL_TYPE_HC4_UPDATE,
     GGML_METAL_KERNEL_TYPE_SUM_ROWS,
     GGML_METAL_KERNEL_TYPE_POOL_2D_AVG_F32,
     GGML_METAL_KERNEL_TYPE_POOL_2D_MAX_F32,
@@ -952,6 +964,7 @@ static struct ggml_backend_metal_context * ggml_metal_init(ggml_backend_dev_t de
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_ARGSORT_F32_I32_ASC,           argsort_f32_i32_asc,            true);
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_ARGSORT_F32_I32_DESC,          argsort_f32_i32_desc,           true);
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_LEAKY_RELU_F32,                leaky_relu_f32,                 true);
+        GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_F16_H32,        flash_attn_ext_f16_h32,         has_simdgroup_mm);
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_F16_H64,        flash_attn_ext_f16_h64,         has_simdgroup_mm);
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_F16_H80,        flash_attn_ext_f16_h80,         has_simdgroup_mm);
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_F16_H96,        flash_attn_ext_f16_h96,         has_simdgroup_mm);
@@ -994,6 +1007,7 @@ static struct ggml_backend_metal_context * ggml_metal_init(ggml_backend_dev_t de
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_Q8_0_H112,      flash_attn_ext_q8_0_h112,       has_simdgroup_mm);
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_Q8_0_H128,      flash_attn_ext_q8_0_h128,       has_simdgroup_mm);
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_Q8_0_H256,      flash_attn_ext_q8_0_h256,       has_simdgroup_mm);
+        GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_SHORT_H32,      flash_attn_ext_short_h32,      has_simdgroup_reduction);
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_VEC_F16_H128,   flash_attn_ext_vec_f16_h128,    has_simdgroup_reduction);
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_VEC_BF16_H128,  flash_attn_ext_vec_bf16_h128,   has_simdgroup_reduction && use_bfloat);
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_VEC_Q4_0_H128,  flash_attn_ext_vec_q4_0_h128,   has_simdgroup_reduction);
@@ -1038,6 +1052,16 @@ static struct ggml_backend_metal_context * ggml_metal_init(ggml_backend_dev_t de
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_SQRT,                          sqrt,                           true);
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_SIN,                           sin,                            true);
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_COS,                           cos,                            true);
+        GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_MOE_TOP1, moe_top1, has_simdgroup_reduction);
+        GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_MOE_SWIGLU_Q8, moe_swiglu_q8, has_simdgroup_reduction);
+        GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_MOE_DOWN_HC4, moe_down_hc4, has_simdgroup_reduction);
+        GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_ENGRAM_GATHER,                engram_gather,                   true);
+        GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_ENGRAM_APPLY,                 engram_apply,                    has_simdgroup_reduction);
+        GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_SWIGLU_PACKED,                swiglu_packed,                  true);
+        GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_HC4_ROUTER,                    hc4_router,                     has_simdgroup_reduction);
+        GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_HC4_ROUTE_MIX,                 hc4_route_mix,                  has_simdgroup_reduction);
+        GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_HC4_MIX,                       hc4_mix,                        true);
+        GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_HC4_UPDATE,                    hc4_update,                     true);
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_SUM_ROWS,                      sum_rows,                       true);
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_ARGMAX,                        argmax,                         true);
         GGML_METAL_ADD_KERNEL(GGML_METAL_KERNEL_TYPE_POOL_2D_AVG_F32,               pool_2d_avg_f32,                true);
@@ -1231,6 +1255,18 @@ static bool ggml_metal_supports_op(const struct ggml_backend_metal_device_contex
             return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_LOG:
             return false; // TODO: implement
+        case GGML_OP_HC4_ROUTER:
+            return has_simdgroup_reduction;
+        case GGML_OP_HC4_MIX:
+        case GGML_OP_HC4_UPDATE:
+        case GGML_OP_SWIGLU_PACKED:
+        case GGML_OP_ENGRAM_GATHER:
+            return true;
+        case GGML_OP_ENGRAM_APPLY:
+        case GGML_OP_MOE_TOP1:
+        case GGML_OP_MOE_SWIGLU_Q8:
+        case GGML_OP_MOE_DOWN_HC4:
+            return has_simdgroup_reduction;
         case GGML_OP_SUM_ROWS:
         case GGML_OP_SOFT_MAX:
         case GGML_OP_GROUP_NORM:
@@ -1269,6 +1305,9 @@ static bool ggml_metal_supports_op(const struct ggml_backend_metal_device_contex
         case GGML_OP_FLASH_ATTN_EXT:
             if (op->src[1]->type != op->src[2]->type) {
                 return false;
+            }
+            if (op->src[0]->ne[0] == 32) {
+                return has_simdgroup_mm && op->src[1]->type == GGML_TYPE_F16;
             }
             return has_simdgroup_mm; // TODO: over-restricted for vec-kernels
         case GGML_OP_SSM_CONV:
@@ -1938,6 +1977,125 @@ static void ggml_metal_encode_node(
                 const int64_t n = ggml_nelements(dst);
 
                 [encoder dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            } break;
+        case GGML_OP_MOE_TOP1:
+            {
+                const uint32_t width = src0->ne[0];
+                id<MTLComputePipelineState> pipeline = ctx->kernels[GGML_METAL_KERNEL_TYPE_MOE_TOP1].pipeline;
+                [encoder setComputePipelineState:pipeline];
+                [encoder setBuffer:id_src0 offset:offs_src0 atIndex:0];
+                [encoder setBuffer:id_src1 offset:offs_src1 atIndex:1];
+                [encoder setBuffer:id_dst offset:offs_dst atIndex:2];
+                [encoder setBytes:&width length:sizeof(width) atIndex:3];
+                [encoder dispatchThreadgroups:MTLSizeMake(dst->ne[1], 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(8 * pipeline.threadExecutionWidth, 1, 1)];
+            } break;
+        case GGML_OP_MOE_SWIGLU_Q8:
+            {
+                const uint32_t width = src0->ne[0];
+                const uint32_t ffn = dst->ne[0];
+                id<MTLComputePipelineState> pipeline = ctx->kernels[GGML_METAL_KERNEL_TYPE_MOE_SWIGLU_Q8].pipeline;
+                [encoder setComputePipelineState:pipeline];
+                [encoder setBuffer:id_src0 offset:offs_src0 atIndex:0];
+                [encoder setBuffer:id_src1 offset:offs_src1 atIndex:1];
+                [encoder setBuffer:id_src2 offset:offs_src2 atIndex:2];
+                [encoder setBuffer:id_dst offset:offs_dst atIndex:3];
+                [encoder setBytes:&width length:sizeof(width) atIndex:4];
+                [encoder setBytes:&ffn length:sizeof(ffn) atIndex:5];
+                [encoder dispatchThreadgroups:MTLSizeMake((ffn + 7) / 8, dst->ne[2], 1)
+                        threadsPerThreadgroup:MTLSizeMake(2 * pipeline.threadExecutionWidth, 1, 1)];
+            } break;
+        case GGML_OP_MOE_DOWN_HC4:
+            {
+                const uint32_t ffn = src0->ne[0];
+                const uint32_t width = dst->ne[0];
+                size_t offset_streams = 0, offset_logits = 0;
+                id<MTLBuffer> streams = ggml_metal_get_buffer(node->src[3], &offset_streams);
+                id<MTLBuffer> logits = ggml_metal_get_buffer(node->src[4], &offset_logits);
+                id<MTLComputePipelineState> pipeline = ctx->kernels[GGML_METAL_KERNEL_TYPE_MOE_DOWN_HC4].pipeline;
+                [encoder setComputePipelineState:pipeline];
+                [encoder setBuffer:id_src0 offset:offs_src0 atIndex:0];
+                [encoder setBuffer:id_src1 offset:offs_src1 atIndex:1];
+                [encoder setBuffer:id_src2 offset:offs_src2 atIndex:2];
+                [encoder setBuffer:streams offset:offset_streams atIndex:3];
+                [encoder setBuffer:logits offset:offset_logits atIndex:4];
+                [encoder setBuffer:id_dst offset:offs_dst atIndex:5];
+                [encoder setBytes:&ffn length:sizeof(ffn) atIndex:6];
+                [encoder setBytes:&width length:sizeof(width) atIndex:7];
+                [encoder dispatchThreadgroups:MTLSizeMake((width + 7) / 8, dst->ne[2], 1)
+                        threadsPerThreadgroup:MTLSizeMake(2 * pipeline.threadExecutionWidth, 1, 1)];
+            } break;
+        case GGML_OP_ENGRAM_GATHER:
+        case GGML_OP_ENGRAM_APPLY:
+            {
+                size_t offs_src3 = 0;
+                id<MTLBuffer> id_src3 = ggml_metal_get_buffer(node->src[3], &offs_src3);
+                const bool gather = dst->op == GGML_OP_ENGRAM_GATHER;
+                const int kernel = gather ? GGML_METAL_KERNEL_TYPE_ENGRAM_GATHER : GGML_METAL_KERNEL_TYPE_ENGRAM_APPLY;
+                id<MTLComputePipelineState> pipeline = ctx->kernels[kernel].pipeline;
+                const uint32_t width = dst->ne[0];
+                [encoder setComputePipelineState:pipeline];
+                [encoder setBuffer:id_src0 offset:offs_src0 atIndex:0];
+                [encoder setBuffer:id_src1 offset:offs_src1 atIndex:1];
+                [encoder setBuffer:id_src2 offset:offs_src2 atIndex:2];
+                [encoder setBuffer:id_src3 offset:offs_src3 atIndex:3];
+                [encoder setBuffer:id_dst offset:offs_dst atIndex:4];
+                [encoder setBytes:&width length:sizeof(width) atIndex:5];
+                [encoder dispatchThreadgroups:MTLSizeMake(dst->ne[1], 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(gather ? 64 : 32, 1, 1)];
+            } break;
+        case GGML_OP_SWIGLU_PACKED:
+            {
+                const uint32_t width = dst->ne[0] / 4;
+                const uint32_t n = ggml_nelements(dst) / 4;
+                id<MTLComputePipelineState> pipeline = ctx->kernels[GGML_METAL_KERNEL_TYPE_SWIGLU_PACKED].pipeline;
+                [encoder setComputePipelineState:pipeline];
+                [encoder setBuffer:id_src0 offset:offs_src0 atIndex:0];
+                [encoder setBuffer:id_dst offset:offs_dst atIndex:1];
+                [encoder setBytes:&width length:sizeof(width) atIndex:2];
+                [encoder setBytes:&n length:sizeof(n) atIndex:3];
+                [encoder dispatchThreadgroups:MTLSizeMake((n + 127) / 128, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } break;
+        case GGML_OP_HC4_ROUTER:
+            {
+                const uint32_t width = 4 * ne00;
+                const float eps = ggml_get_op_params_f32(dst, 0);
+                const bool mix = dst->ne[0] != 8;
+                const uint32_t tokens = ne02;
+                const int kernel = mix ? GGML_METAL_KERNEL_TYPE_HC4_ROUTE_MIX : GGML_METAL_KERNEL_TYPE_HC4_ROUTER;
+                id<MTLComputePipelineState> pipeline = ctx->kernels[kernel].pipeline;
+                [encoder setComputePipelineState:pipeline];
+                [encoder setBuffer:id_src0 offset:offs_src0 atIndex:0];
+                [encoder setBuffer:id_src1 offset:offs_src1 atIndex:1];
+                [encoder setBuffer:id_src2 offset:offs_src2 atIndex:2];
+                [encoder setBuffer:id_dst  offset:offs_dst  atIndex:3];
+                [encoder setBytes:&width length:sizeof(width) atIndex:4];
+                [encoder setBytes:&eps length:sizeof(eps) atIndex:5];
+                if (mix) {
+                    [encoder setBytes:&tokens length:sizeof(tokens) atIndex:6];
+                }
+
+                [encoder dispatchThreadgroups:MTLSizeMake(ne02, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(8 * pipeline.threadExecutionWidth, 1, 1)];
+            } break;
+        case GGML_OP_HC4_MIX:
+        case GGML_OP_HC4_UPDATE:
+            {
+                const bool mix = dst->op == GGML_OP_HC4_MIX;
+                const uint32_t width = ne00;
+                const int kernel = mix ? GGML_METAL_KERNEL_TYPE_HC4_MIX : GGML_METAL_KERNEL_TYPE_HC4_UPDATE;
+                id<MTLComputePipelineState> pipeline = ctx->kernels[kernel].pipeline;
+                [encoder setComputePipelineState:pipeline];
+                [encoder setBuffer:id_src0 offset:offs_src0 atIndex:0];
+                [encoder setBuffer:id_src1 offset:offs_src1 atIndex:1];
+                [encoder setBuffer:id_dst  offset:offs_dst  atIndex:2];
+                [encoder setBytes:&width length:sizeof(width) atIndex:3];
+                if (!mix) {
+                    [encoder setBuffer:id_src2 offset:offs_src2 atIndex:4];
+                }
+
+                [encoder dispatchThreadgroups:MTLSizeMake(ne02, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             } break;
         case GGML_OP_SUM_ROWS:
             {
@@ -2707,7 +2865,9 @@ static void ggml_metal_encode_node(
                 // ne20 = n_used_experts
                 // ne21 = n_rows
                 const int dst_rows = ne20*ne21;
-                const int dst_rows_min = n_as;
+                const char * mv_limit = getenv("ZENZ_METAL_MOE_MV_MAX");
+                const int dst_rows_min = src0t == GGML_TYPE_Q8_0 && ne20 == 1 && mv_limit
+                    ? MAX(n_as, atoi(mv_limit)) : n_as;
                 const int dst_rows_max = (device.maxThreadgroupMemoryLength - 32 - 8192)/4;
 
                 // max size of the rowids array in the kernel shared buffer
@@ -3635,11 +3795,17 @@ static void ggml_metal_encode_node(
 
                 // TODO: add vec kernels for (ne00%64 == 0) and maybe also for (ne00%32 == 0)
                 //       for now avoiding mainly to keep the number of templates/kernels a bit lower
-                if (ne01 >= 4 || (ne00%128 != 0)) {
+                const bool use_short_h32 = ne00 == 32 && ne01 == 1 && ne11 <= 128 &&
+                    src1->type == GGML_TYPE_F16 && max_bias == 0.0f && logit_softcap == 0.0f &&
+                    id_src3 && getenv("ZENZ_BENCH_SHORT_FLASH_Q1") != NULL;
+                if (use_short_h32) {
+                    pipeline = ctx->kernels[GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_SHORT_H32].pipeline;
+                } else if (ne01 >= 4 || (ne00%128 != 0)) {
                     switch (src1->type) {
                         case GGML_TYPE_F16:
                             {
                                 switch (ne00) {
+                                    case 32:  pipeline = ctx->kernels[GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_F16_H32 ].pipeline; break;
                                     case 64:  pipeline = ctx->kernels[GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_F16_H64 ].pipeline; break;
                                     case 80:  pipeline = ctx->kernels[GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_F16_H80 ].pipeline; break;
                                     case 96:  pipeline = ctx->kernels[GGML_METAL_KERNEL_TYPE_FLASH_ATTN_EXT_F16_H96 ].pipeline; break;
@@ -3848,7 +4014,10 @@ static void ggml_metal_encode_node(
                 }
                 [encoder setBuffer:id_dst offset:offs_dst       atIndex:5];
 
-                if (!use_vec_kernel) {
+                if (use_short_h32) {
+                    [encoder dispatchThreadgroups:MTLSizeMake(ne02, ne03, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else if (!use_vec_kernel) {
                     // half8x8 kernel
                     const int64_t nqptg = 8;  // queries per threadgroup    !! sync with kernel template arguments !!
                     const int64_t ncpsg = 32; // cache values per simdgroup !! sync with kernel template arguments !!

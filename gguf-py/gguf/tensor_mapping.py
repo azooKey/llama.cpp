@@ -263,6 +263,9 @@ class TensorNameMap:
             "model.layers.{bid}.post_feedforward_layernorm", # gemma2 olmo2
         ),
 
+        MODEL_TENSOR.HC_ATTN_ROUTER: ("model.layers.{bid}.attn.router",),
+        MODEL_TENSOR.HC_FFN_ROUTER: ("model.layers.{bid}.ffn.router",),
+
         MODEL_TENSOR.FFN_GATE_INP: (
             "layers.{bid}.feed_forward.gate",                   # mixtral
             "model.layers.{bid}.block_sparse_moe.gate",         # mixtral phimoe

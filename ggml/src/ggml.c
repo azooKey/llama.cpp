@@ -994,9 +994,18 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "CROSS_ENTROPY_LOSS",
     "CROSS_ENTROPY_LOSS_BACK",
     "OPT_STEP_ADAMW",
+    "HC4_ROUTER",
+    "HC4_MIX",
+    "HC4_UPDATE",
+    "SWIGLU_PACKED",
+    "ENGRAM_GATHER",
+    "ENGRAM_APPLY",
+    "MOE_TOP1",
+    "MOE_SWIGLU_Q8",
+    "MOE_DOWN_HC4",
 };
 
-static_assert(GGML_OP_COUNT == 83, "GGML_OP_COUNT != 83");
+static_assert(GGML_OP_COUNT == 92, "GGML_OP_COUNT != 92");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1091,9 +1100,18 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "cross_entropy_loss(x,y)",
     "cross_entropy_loss_back(x,y)",
     "adamw(x)",
+    "hc4_router(x,y,z)",
+    "hc4_mix(x,y)",
+    "hc4_update(x,y,z)",
+    "swiglu_packed(x)",
+    "engram_gather(x,y,z,ids)",
+    "engram_apply(x,v,q,k)",
+    "moe_top1(w,x)",
+    "moe_swiglu_q8(w,x,ids)",
+    "moe_down_hc4(w,x,ids,streams,logits)",
 };
 
-static_assert(GGML_OP_COUNT == 83, "GGML_OP_COUNT != 83");
+static_assert(GGML_OP_COUNT == 92, "GGML_OP_COUNT != 92");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -2245,6 +2263,76 @@ struct ggml_tensor * ggml_sum_rows(
     return result;
 }
 
+static struct ggml_tensor * ggml_hc4_router_impl(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * streams,
+        struct ggml_tensor  * weight,
+        struct ggml_tensor  * bias,
+        float                 eps,
+        bool                  mix) {
+    GGML_ASSERT(streams->type == GGML_TYPE_F32 && ggml_is_contiguous(streams));
+    GGML_ASSERT(streams->ne[1] == 4 && streams->ne[3] == 1);
+    GGML_ASSERT(weight->type == GGML_TYPE_F32 && ggml_is_contiguous(weight));
+    GGML_ASSERT(weight->ne[0] == 4 * streams->ne[0] && weight->ne[1] == 8 && ggml_is_matrix(weight));
+    GGML_ASSERT(bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) && ggml_nelements(bias) == 8);
+    struct ggml_tensor * result = mix
+        ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (streams->ne[0] + 8) * streams->ne[2])
+        : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8, streams->ne[2]);
+    result->op = GGML_OP_HC4_ROUTER;
+    result->src[0] = streams;
+    result->src[1] = weight;
+    result->src[2] = bias;
+    ggml_set_op_params(result, &eps, sizeof(eps));
+    return result;
+}
+
+struct ggml_tensor * ggml_hc4_router(
+        struct ggml_context * ctx, struct ggml_tensor * streams,
+        struct ggml_tensor * weight, struct ggml_tensor * bias, float eps) {
+    return ggml_hc4_router_impl(ctx, streams, weight, bias, eps, false);
+}
+
+struct ggml_tensor * ggml_hc4_route_mix(
+        struct ggml_context * ctx, struct ggml_tensor * streams,
+        struct ggml_tensor * weight, struct ggml_tensor * bias, float eps) {
+    return ggml_hc4_router_impl(ctx, streams, weight, bias, eps, true);
+}
+
+static void ggml_hc4_assert_inputs(const struct ggml_tensor * streams, const struct ggml_tensor * logits) {
+    GGML_ASSERT(streams->type == GGML_TYPE_F32 && ggml_is_contiguous(streams));
+    GGML_ASSERT(streams->ne[1] == 4 && streams->ne[3] == 1);
+    GGML_ASSERT(logits->type == GGML_TYPE_F32 && ggml_is_contiguous(logits));
+    GGML_ASSERT(logits->ne[0] == 8 && logits->ne[1] == streams->ne[2] && ggml_is_matrix(logits));
+}
+
+struct ggml_tensor * ggml_hc4_mix(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * streams,
+        struct ggml_tensor  * logits) {
+    ggml_hc4_assert_inputs(streams, logits);
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, streams->ne[0], streams->ne[2]);
+    result->op = GGML_OP_HC4_MIX;
+    result->src[0] = streams;
+    result->src[1] = logits;
+    return result;
+}
+
+struct ggml_tensor * ggml_hc4_update(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * streams,
+        struct ggml_tensor  * logits,
+        struct ggml_tensor  * delta) {
+    ggml_hc4_assert_inputs(streams, logits);
+    GGML_ASSERT(delta->type == GGML_TYPE_F32 && ggml_is_contiguous(delta));
+    GGML_ASSERT(delta->ne[0] == streams->ne[0] && delta->ne[1] == streams->ne[2] && ggml_is_matrix(delta));
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, streams);
+    result->op = GGML_OP_HC4_UPDATE;
+    result->src[0] = streams;
+    result->src[1] = logits;
+    result->src[2] = delta;
+    return result;
+}
+
 // ggml_mean
 
 struct ggml_tensor * ggml_mean(
@@ -2512,6 +2600,90 @@ struct ggml_tensor * ggml_gelu_quick_inplace(
 }
 
 // ggml_silu
+
+struct ggml_tensor * ggml_engram_gather(
+        struct ggml_context * ctx, struct ggml_tensor * table2, struct ggml_tensor * table3,
+        struct ggml_tensor * table4, struct ggml_tensor * ids) {
+    GGML_ASSERT(table2->type == GGML_TYPE_F16 && table3->type == GGML_TYPE_F16 && table4->type == GGML_TYPE_F16);
+    GGML_ASSERT(table2->ne[0] == 32 && table3->ne[0] == 16 && table4->ne[0] == 16);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[0] == 3);
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, ids->ne[1]);
+    result->op = GGML_OP_ENGRAM_GATHER;
+    result->src[0] = table2;
+    result->src[1] = table3;
+    result->src[2] = table4;
+    result->src[3] = ids;
+    return result;
+}
+
+struct ggml_tensor * ggml_engram_apply(
+        struct ggml_context * ctx, struct ggml_tensor * x, struct ggml_tensor * value,
+        struct ggml_tensor * query, struct ggml_tensor * key) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && value->type == GGML_TYPE_F32 &&
+                query->type == GGML_TYPE_F32 && key->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_are_same_shape(x, value) && ggml_are_same_shape(query, key) &&
+                query->ne[0] == 32 && query->ne[1] == x->ne[1]);
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, x);
+    result->op = GGML_OP_ENGRAM_APPLY;
+    result->src[0] = x;
+    result->src[1] = value;
+    result->src[2] = query;
+    result->src[3] = key;
+    return result;
+}
+
+struct ggml_tensor * ggml_moe_top1(
+        struct ggml_context * ctx, struct ggml_tensor * router, struct ggml_tensor * input) {
+    GGML_ASSERT(router->type == GGML_TYPE_F16 && input->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(router) && ggml_is_contiguous(input));
+    GGML_ASSERT(router->ne[0] == input->ne[0] && router->ne[1] == 8);
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, input->ne[1]);
+    result->op = GGML_OP_MOE_TOP1;
+    result->src[0] = router;
+    result->src[1] = input;
+    return result;
+}
+
+struct ggml_tensor * ggml_moe_swiglu_q8(
+        struct ggml_context * ctx, struct ggml_tensor * experts, struct ggml_tensor * input,
+        struct ggml_tensor * ids) {
+    GGML_ASSERT(experts->type == GGML_TYPE_Q8_0 && input->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(experts) && ggml_is_contiguous(input) && ggml_is_contiguous(ids));
+    GGML_ASSERT(experts->ne[0] == input->ne[0] && experts->ne[1] % 2 == 0);
+    GGML_ASSERT(ids->ne[0] == 1 && ids->ne[1] == input->ne[1]);
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, experts->ne[1] / 2, 1, input->ne[1]);
+    result->op = GGML_OP_MOE_SWIGLU_Q8;
+    result->src[0] = experts;
+    result->src[1] = input;
+    result->src[2] = ids;
+    return result;
+}
+
+struct ggml_tensor * ggml_moe_down_hc4(
+        struct ggml_context * ctx, struct ggml_tensor * experts, struct ggml_tensor * input,
+        struct ggml_tensor * ids, struct ggml_tensor * streams, struct ggml_tensor * logits) {
+    ggml_hc4_assert_inputs(streams, logits);
+    GGML_ASSERT(experts->type == GGML_TYPE_Q8_0 && input->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(experts) && ggml_is_contiguous(input) && ggml_is_contiguous(ids));
+    GGML_ASSERT(experts->ne[0] == input->ne[0] && experts->ne[1] == streams->ne[0]);
+    GGML_ASSERT(ids->ne[0] == 1 && input->ne[1] == 1 && ids->ne[1] == input->ne[2] && input->ne[2] == streams->ne[2]);
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, streams);
+    result->op = GGML_OP_MOE_DOWN_HC4;
+    result->src[0] = experts;
+    result->src[1] = input;
+    result->src[2] = ids;
+    result->src[3] = streams;
+    result->src[4] = logits;
+    return result;
+}
+
+struct ggml_tensor * ggml_swiglu_packed(struct ggml_context * ctx, struct ggml_tensor * a) {
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && ggml_is_contiguous(a) && a->ne[0] % 8 == 0);
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, a->ne[0]/2, a->ne[1], a->ne[2], a->ne[3]);
+    result->op = GGML_OP_SWIGLU_PACKED;
+    result->src[0] = a;
+    return result;
+}
 
 struct ggml_tensor * ggml_silu(
         struct ggml_context * ctx,

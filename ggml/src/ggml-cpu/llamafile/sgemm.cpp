@@ -459,6 +459,75 @@ class tinyBLAS {
 //////////////////////////////////////////////////////////////////////////////////////////
 // QUANT ZERO MATRIX MULTIPLICATION
 
+// A 4x4 tile for Q8_0. I8MM computes four integer dot products per instruction.
+// Keep each 32-value block's quantization scales separate before accumulation.
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+static void zenz_q8_i8mm_4x4(int64_t m, int64_t n, int64_t k,
+                            const block_q8_0 * a, int64_t lda,
+                            const block_q8_0 * b, int64_t ldb,
+                            float * c, int64_t ldc, int ith, int nth) {
+    struct Products {
+        int8x16_t bytes[4];
+        float32x4_t scales;
+    };
+    const auto pair = [](const block_q8_0 & x, const block_q8_0 & y, bool rows) {
+        Products result;
+        for (int half = 0; half < 2; ++half) {
+            const auto x_half = vreinterpretq_s64_s8(vld1q_s8(x.qs + 16 * half));
+            const auto y_half = vreinterpretq_s64_s8(vld1q_s8(y.qs + 16 * half));
+            result.bytes[2 * half] = vreinterpretq_s8_s64(vzip1q_s64(x_half, y_half));
+            result.bytes[2 * half + 1] = vreinterpretq_s8_s64(vzip2q_s64(x_half, y_half));
+        }
+        const float x_scale = unhalf(x.d);
+        const float y_scale = unhalf(y.d);
+        if (rows) {
+            result.scales = vcombine_f32(vdup_n_f32(x_scale), vdup_n_f32(y_scale));
+        } else {
+            const float scales[2] = {x_scale, y_scale};
+            result.scales = vcombine_f32(vld1_f32(scales), vld1_f32(scales));
+        }
+        return result;
+    };
+    const int64_t row_tiles = m / 4;
+    const int64_t jobs = row_tiles * (n / 4);
+    const int64_t start = jobs * ith / nth;
+    const int64_t end = jobs * (ith + 1) / nth;
+    for (int64_t job = start; job < end; ++job) {
+        const int64_t i = 4 * (job % row_tiles);
+        const int64_t j = 4 * (job / row_tiles);
+        const block_q8_0 * weights = a + i * lda;
+        const block_q8_0 * activations = b + j * ldb;
+        float32x4_t sums[2][2] = {};
+        for (int64_t l = 0; l < k; ++l) {
+            const Products w[] = {
+                pair(weights[l], weights[lda + l], true),
+                pair(weights[2 * lda + l], weights[3 * lda + l], true),
+            };
+            const Products x[] = {
+                pair(activations[l], activations[ldb + l], false),
+                pair(activations[2 * ldb + l], activations[3 * ldb + l], false),
+            };
+            for (int tile_j = 0; tile_j < 2; ++tile_j) {
+                for (int tile_i = 0; tile_i < 2; ++tile_i) {
+                    int32x4_t dot = vdupq_n_s32(0);
+                    for (int q = 0; q < 4; ++q) {
+                        dot = vmmlaq_s32(dot, w[tile_i].bytes[q], x[tile_j].bytes[q]);
+                    }
+                    sums[tile_j][tile_i] = vfmaq_f32(sums[tile_j][tile_i], vcvtq_f32_s32(dot),
+                                                    vmulq_f32(w[tile_i].scales, x[tile_j].scales));
+                }
+            }
+        }
+        for (int tile_j = 0; tile_j < 2; ++tile_j) {
+            const auto lo = sums[tile_j][0];
+            const auto hi = sums[tile_j][1];
+            vst1q_f32(c + i + (j + 2 * tile_j) * ldc, vuzp1q_f32(lo, hi));
+            vst1q_f32(c + i + (j + 2 * tile_j + 1) * ldc, vuzp2q_f32(lo, hi));
+        }
+    }
+}
+#endif
+
 #if defined(__ARM_FEATURE_DOTPROD)
 template <typename TA>
 class tinyBLAS_Q0_ARM {
@@ -2496,6 +2565,14 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
         tb.matmul(m, n);
         return true;
 #elif defined(__ARM_FEATURE_DOTPROD)
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+        static const bool enable_i8mm = std::getenv("ZENZ_CPU_Q8_I8MM") != nullptr;
+        if (enable_i8mm && n >= 4 && n % 4 == 0 && m % 4 == 0) {
+            zenz_q8_i8mm_4x4(m, n, k, (const block_q8_0 *) A, lda, (const block_q8_0 *) B, ldb,
+                             (float *) C, ldc, params->ith, params->nth);
+            return true;
+        }
+#endif
         tinyBLAS_Q0_ARM<block_q8_0> tb{
             k, (const block_q8_0 *)A, lda,
             (const block_q8_0 *)B, ldb,

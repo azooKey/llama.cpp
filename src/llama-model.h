@@ -132,6 +132,17 @@ struct llama_layer_convnext {
 };
 
 struct llama_layer {
+    struct ggml_tensor * ffn_gate_up = nullptr;
+    struct ggml_tensor * ffn_gate_up_exps = nullptr;
+    struct ggml_tensor * engram_tables[3] = {};
+    struct ggml_tensor * engram_query = nullptr;
+    struct ggml_tensor * engram_key = nullptr;
+    struct ggml_tensor * engram_value = nullptr;
+    struct ggml_tensor * hc_attn_router = nullptr;
+    struct ggml_tensor * hc_attn_router_b = nullptr;
+    struct ggml_tensor * hc_ffn_router = nullptr;
+    struct ggml_tensor * hc_ffn_router_b = nullptr;
+
     // normalization
     struct ggml_tensor * attn_norm       = nullptr;
     struct ggml_tensor * attn_norm_b     = nullptr;

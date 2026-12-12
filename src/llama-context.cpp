@@ -58,7 +58,67 @@ static int32_t llama_relative_position_bucket(llama_pos x, llama_pos y, uint64_t
     return relative_bucket;
 }
 
+// The common append and tail-replacement path keeps recent positions adjacent.
+static llama_token engram_token_at(const llama_kv_cache & cache, int64_t hint, llama_pos pos, llama_seq_id seq) {
+    if (pos < 0) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const auto matches = [pos, seq](const llama_kv_cell & cell) {
+        return cell.pos == pos && cell.has_seq_id(seq);
+    };
+    if (hint >= 0 && hint < cache.size && matches(cache.cells[hint])) {
+        return cache.cells[hint].token;
+    }
+    const auto cell = std::find_if(cache.cells.begin(), cache.cells.end(), matches);
+    return cell == cache.cells.end() ? LLAMA_TOKEN_NULL : cell->token;
+}
+
+static void set_engram_inputs(llama_context & lctx, const llama_ubatch & ubatch) {
+    if (!lctx.inp_engram[0] && !lctx.inp_engram_ids) {
+        return;
+    }
+    GGML_ASSERT(ubatch.token && ubatch.pos && lctx.kv_self.track_token_ids);
+    std::vector<int32_t> slots[3];
+    std::vector<int32_t> packed;
+    if (lctx.inp_engram_ids) packed.reserve(3 * ubatch.n_tokens);
+    const uint32_t salts[] = {0x85ebca77u, 0xc2b2ae3du, 0x27d4eb2fu};
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        const auto pos = ubatch.pos[i];
+        const auto seq = ubatch.seq_id[i / ubatch.n_seq_tokens][0];
+        const auto slot = int64_t(lctx.kv_self.head) + i;
+        // A marker can skip three bytes. The fourth-order hash then needs six prior tokens.
+        uint32_t history[7] = {uint32_t(ubatch.token[i])};
+        for (int lag = 1; lag <= 6; ++lag) {
+            const auto token = engram_token_at(lctx.kv_self, slot - lag, pos - lag, seq);
+            history[lag] = token == LLAMA_TOKEN_NULL ? lctx.model.vocab.n_tokens() : uint32_t(token);
+        }
+        const auto at = [&history](int lag) { return history[lag]; };
+        const auto marker = [&](int lag) {
+            return at(lag) == 203 && at(lag + 1) == 120 && at(lag + 2) == 172;
+        };
+        bool recent = marker(0);
+        uint32_t hash = (at(recent ? 3 : 0) + 1) * 0x9e3779b1u;
+        for (int lag = 1; lag <= 3; ++lag) {
+            recent = recent || marker(lag);
+            hash ^= (at(lag + (recent ? 3 : 0)) + 1) * salts[lag - 1];
+            uint32_t mixed = (hash ^ (hash >> 16)) * 0x7feb352du;
+            const int32_t slot = (mixed ^ (mixed >> 15)) & lctx.engram_bucket_mask[lag - 1];
+            if (lctx.inp_engram_ids) packed.push_back(slot);
+            else slots[lag - 1].push_back(slot);
+        }
+    }
+    if (lctx.inp_engram_ids) {
+        ggml_backend_tensor_set(lctx.inp_engram_ids, packed.data(), 0, packed.size() * sizeof(int32_t));
+        return;
+    }
+    for (int order = 0; order < 3; ++order) {
+        ggml_backend_tensor_set(lctx.inp_engram[order], slots[order].data(), 0,
+                                slots[order].size() * sizeof(int32_t));
+    }
+}
+
 void llama_set_inputs(llama_context & lctx, const llama_ubatch & ubatch) {
+    set_engram_inputs(lctx, ubatch);
     //
     // set input data
     //
@@ -914,6 +974,9 @@ struct llama_data_write {
 
                 write(&pos,      sizeof(pos));
                 write(&n_seq_id, sizeof(n_seq_id));
+                if (kv_self.track_token_ids) {
+                    write(&cell.token, sizeof(cell.token));
+                }
 
                 if (n_seq_id) {
                     for (auto seq_id : cell.seq_id) {
@@ -1162,6 +1225,12 @@ struct llama_data_read {
                 }
 
                 batch.pos[i] = pos;
+                if (kv_self.track_token_ids) {
+                    read_to(&batch.token[i], sizeof(batch.token[i]));
+                    if (batch.token[i] < 0 || uint32_t(batch.token[i]) >= ctx->model.vocab.n_tokens()) {
+                        return false;
+                    }
+                }
             }
             batch.n_seq_id[0] = 1;
             batch.seq_id[0] = &dest_seq_id;
@@ -1197,6 +1266,12 @@ struct llama_data_read {
                 read_to(&n_seq_id, sizeof(n_seq_id));
 
                 cell.pos = pos;
+                if (kv_self.track_token_ids) {
+                    read_to(&cell.token, sizeof(cell.token));
+                    if (cell.token < 0 || uint32_t(cell.token) >= ctx->model.vocab.n_tokens()) {
+                        return false;
+                    }
+                }
 
                 for (uint32_t j = 0; j < n_seq_id; ++j) {
                     llama_seq_id seq_id;

@@ -6,6 +6,7 @@
 #include "llama-model.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <map>
 
@@ -13,7 +14,8 @@ static const llama_kv_cache_slot_info llama_kv_cache_slot_info_failed{false};
 
 uint32_t llama_kv_cache_get_padding(const struct llama_cparams & cparams) {
     // the FA kernels require padding to avoid extra runtime boundary checks
-    return cparams.flash_attn ? 256u : 32u;
+    static const bool narrow_flash_tiles = std::getenv("ZENZ_BENCH_NARROW_FLASH_KV") != nullptr;
+    return cparams.flash_attn && !narrow_flash_tiles ? 256u : 32u;
 }
 
 bool llama_kv_cache_init(
@@ -32,7 +34,9 @@ bool llama_kv_cache_init(
 
     cache.recurrent = llama_model_is_recurrent(&model);
     cache.v_trans   = !cache.recurrent && !cparams.flash_attn;
-    cache.can_shift = !cache.recurrent && model.arch != LLM_ARCH_DEEPSEEK2; // not supported due to MLA
+    cache.track_token_ids = std::any_of(model.layers.begin(), model.layers.end(),
+            [](const llama_layer & layer) { return layer.engram_tables[0] != nullptr; });
+    cache.can_shift = !cache.recurrent && model.arch != LLM_ARCH_DEEPSEEK2 && !cache.track_token_ids;
 
     LLAMA_LOG_INFO("%s: kv_size = %d, offload = %d, type_k = '%s', type_v = '%s', n_layer = %d, can_shift = %d\n",
             __func__, kv_size, offload, ggml_type_name(type_k), ggml_type_name(type_v), n_layer, cache.can_shift);
@@ -325,7 +329,11 @@ struct llama_kv_cache_slot_info llama_kv_cache_find_slot(
     for (uint32_t s = 0; s < n_seqs; s++) {
         for (uint32_t i = 0; i < n_seq_tokens; ++i) {
             uint32_t k = s*n_seq_tokens + i;
-            cache.cells[cache.head + k].pos = ubatch.pos[k];
+            auto & cell = cache.cells[cache.head + k];
+            cell.pos = ubatch.pos[k];
+            if (cache.track_token_ids) {
+                cell.token = ubatch.token[k];
+            }
 
             for (int32_t j = 0; j < ubatch.n_seq_id[s]; j++) {
                 cache.cells[cache.head + k].seq_id.insert(ubatch.seq_id[s][j]);
